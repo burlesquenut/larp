@@ -1666,8 +1666,9 @@ impl Store {
         self.trim();
     }
 
-    /// Drops kept textures, least recently kept first, until the host
-    /// textures' heaps have the free space the card's budget asks for
+    /// Drops kept textures, least recently kept first, until `kept_bytes`
+    /// is within `LARP_KEPT_CAP_MB` (default 512 MB; 0 = none kept) and the
+    /// host textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
     /// is kept. Looked at once a frame, at the first call of it: a frame
@@ -1677,7 +1678,13 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == frame {
+        let cap = kept_cap_bytes();
+        while self.kept_bytes > cap {
+            if self.drop_oldest(frame).is_none() {
+                break;
+            }
+        }
+        if self.kept.is_empty() || self.looked == frame {
             return;
         }
         self.looked = frame;
@@ -1714,6 +1721,27 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// Maximum bytes held in `Store::kept` before immediate LRU eviction
+/// (`LARP_KEPT_CAP_MB`: MB, default 512; `off` or `unlimited` disables the
+/// cap). Prevents unbounded VRAM hoarding and 64 MB D3D12MA block
+/// fragmentation across long sessions (#566).
+fn kept_cap_bytes() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = match std::env::var("LARP_KEPT_CAP_MB").ok().as_deref().map(str::trim) {
+            Some("off" | "unlimited" | "none") => u64::MAX,
+            Some(s) => s.parse::<u64>().map_or(512 << 20, |mb| mb.saturating_mul(1 << 20)),
+            None => 512 << 20,
+        };
+        if cap == u64::MAX {
+            tracing::info!("kept mip cache: uncapped (LARP_KEPT_CAP_MB=unlimited)");
+        } else {
+            tracing::info!(cap_mb = cap >> 20, "kept mip cache: capped (LARP_KEPT_CAP_MB)");
+        }
+        cap
+    })
 }
 
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
