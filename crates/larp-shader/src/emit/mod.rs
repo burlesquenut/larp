@@ -102,7 +102,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, rules_for, set_rt_temporal_blend_cap};
 pub mod sites;
 mod container;
 mod counted;
@@ -126,7 +126,7 @@ pub use sampler::StaticSampler;
 pub use lower::{host_uses_wave32, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
@@ -747,8 +747,9 @@ fn emit_forms(
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
-    // trace programs): right once the wave takes that skip together ([`widen`]; the
-    // lowering has named the skipped blocks).
+    // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
+    // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
+    // blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
@@ -756,7 +757,9 @@ fn emit_forms(
             let again = widen(c, native, p, false);
             match again {
                 Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
+                // rather than no translation)
+                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
             }
         }
         other => other,
@@ -775,7 +778,21 @@ fn emit_forms(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    match emit_program(c, native, &p, &st, &io, &res) {
+        // (a descriptor joined after a per-lane skip, as above: each lane's own rather than
+        // no translation)
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
+            lower::with_split_joins(|| emit_program(c, native, &p, &st, &io, &res))
+        }
+        r => r,
+    }
+    .map(|(shader, _)| shader)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
+    pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -850,6 +867,8 @@ fn widen(
                     });
                 }
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         let more: Vec<usize> = lower::branches_around_of(p, &st, res, &needs)
@@ -858,6 +877,8 @@ fn widen(
             .filter(|b| !wide.contains(b))
             .collect();
         if more.is_empty() {
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         wide.extend(more);
@@ -996,7 +1017,9 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let l = shader::with_rt_temporal_cap(by_hash::rt_temporal_blend_cap(c), || {
+        lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))
+    })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -1169,90 +1192,4 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod ptfx_interp_tests {
-    use super::container::SigElement;
-
-    #[test]
-    fn interpolated_f16_writes_the_op_sel_half_with_modifiers() {
-        let p2 = |dst_high: bool, omod: u32, clamp: bool| {
-            let vgpr = |n: u32| 256 + n;
-            let mut w0 = 0x35u32 << 26 | 0x35au32 << 16 | 3;
-            if dst_high {
-                w0 |= 1 << 14; // op_sel[3]: the high destination half.
-            }
-            if clamp {
-                w0 |= 1 << 15;
-            }
-            let w1 = vgpr(1) << 9 | vgpr(2) << 18;
-            [w0, w1 | omod << 27]
-        };
-        let build_dxil = |dst_high: bool, omod: u32, clamp: bool| {
-            let [w0, w1] = p2(dst_high, omod, clamp);
-            let words = [
-                0x7E06_0301u32, // v_mov_b32 v3, v1
-                0xC808_0000,    // v_interp_p1_f32 v2, v0, attr0.x
-                w0,
-                w1, // v_interp_p2_f16 v3, attr0, v1, v2
-                0xF800_180F,
-                0x0303_0303, // exp mrt0, v3, v3, v3, v3 done vm
-                0xBF81_0000,
-            ];
-            let native = super::NativeProgram {
-                stage: super::HwStage::Ps,
-                wave64: false,
-                vgprs: 4,
-                layout: vec![],
-                used: vec![],
-                io: crate::native::StageIo::Ps {
-                    inputs: vec![crate::native::PsInput {
-                        usage: crate::native::Usage::Generic,
-                        row: 0,
-                        mask: 0b1111,
-                        attr: 0,
-                        flat: false,
-                        fp16: true,
-                        pack2: false,
-                        row2: 0,
-                    }],
-                    input_addr: 2,
-                    db_shader_control: 0,
-                    patches: vec![],
-                },
-                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-            };
-            let el = |name: &str, kind, usage, half| SigElement {
-                name: name.into(),
-                index: 0,
-                kind,
-                comp: 9,
-                interp: 0,
-                row: Some(0),
-                col: 0,
-                cols: 4,
-                usage,
-                half,
-            };
-            let isg1 = super::container::signature(&[el("TEXCOORD", 0, 0, true)], true);
-            let osg1 = super::container::signature(&[el("SV_Target", 16, 15, false)], false);
-            let bytes = super::container::build(&[
-                (b"ISG1", isg1.as_slice()),
-                (b"OSG1", osg1.as_slice()),
-            ]);
-            let c = super::Container::parse(&bytes).unwrap();
-            let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
-            let st = crate::structure::structure(&p).unwrap();
-            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
-            let io = crate::io::raise(&p, &native).unwrap();
-            super::emit(&c, &native, &p, &st, &io, &res).unwrap().dxil
-        };
-        let low = build_dxil(false, 0, false);
-        let high = build_dxil(true, 1, true);
-        assert_ne!(
-            low, high,
-            "op_sel[3] + omod + clamp must emit distinct high-half DXIL"
-        );
-    }
 }

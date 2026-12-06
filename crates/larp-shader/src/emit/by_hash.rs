@@ -261,6 +261,75 @@ fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
+/// Opaque RT reflection temporal resolve (`CS_TemporalResolve2_Opaque_FrameStatistics`).
+/// Transparent/glass passes (`34992f2b65a789a5` Alpha, `cad2edef5ecea3ba` Transmission)
+/// are intentionally left untouched because glass is not represented in the opaque G-buffer.
+const RT_OPAQUE_TEMPORAL_RESOLVE: u64 = 0x71883e40620a567a;
+
+/// Default temporal history cap for opaque RT reflections when `LARP_DLSS_RR=1`:
+/// `1.0` keeps the title's full virtual-hit-reprojected temporal resolver by
+/// default (paired with `DLSSD.SpecularHitDistance` in Phase 3); override with
+/// `LARP_DLSS_RR_RT_BLEND` (e.g. `0.75` or `0.85`, or `0.0` for raw 1-frame).
+const DEFAULT_RT_BLEND_CAP: f32 = 1.0;
+
+static ASKED_RT_BLEND_CAP: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Configures the optional opaque RT reflection temporal blend cap from
+/// `settings.ini` before shader translation (`None` = keep stock denoiser).
+/// Environment variables (`LARP_DLSS_RR_RT_BLEND`, `LARP_DLSS_RR_RAW_RT`) win.
+pub fn set_rt_temporal_blend_cap(cap: Option<f32>) {
+    let bits = match cap {
+        Some(c) if c.is_finite() && c < 0.999 => c.clamp(0.0, 0.99).to_bits(),
+        _ => u32::MAX,
+    };
+    ASKED_RT_BLEND_CAP.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn dlss_rr_rt_blend_cap() -> Option<f32> {
+    if std::env::var("LARP_DLSS_RR_RAW_RT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    {
+        return None;
+    }
+    if let Ok(raw) = std::env::var("LARP_DLSS_RR_RT_BLEND") {
+        let rr = std::env::var("LARP_DLSS_RR")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+            || ASKED_RT_BLEND_CAP.load(std::sync::atomic::Ordering::Relaxed) != u32::MAX;
+        if rr
+            && let Ok(cap) = raw.trim().parse::<f32>()
+            && cap.is_finite()
+            && cap < 0.999
+        {
+            return Some(cap.clamp(0.0, 0.99));
+        }
+        return None;
+    }
+    let bits = ASKED_RT_BLEND_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    if bits == u32::MAX {
+        let rr = std::env::var("LARP_DLSS_RR")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if rr && DEFAULT_RT_BLEND_CAP < 0.999 {
+            Some(DEFAULT_RT_BLEND_CAP)
+        } else {
+            None
+        }
+    } else {
+        Some(f32::from_bits(bits))
+    }
+}
+
+pub(super) fn rt_temporal_blend_cap(c: &Container) -> Option<f32> {
+    rt_temporal_blend_cap_of(hash(c))
+}
+
+fn rt_temporal_blend_cap_of(h: u64) -> Option<f32> {
+    (h == RT_OPAQUE_TEMPORAL_RESOLVE).then(dlss_rr_rt_blend_cap).flatten()
+}
+
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
 /// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
 /// blocks the wave reaches together, instead of the plainer `lower::lane_uniform` and
@@ -343,6 +412,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
+    pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -360,6 +431,9 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT.
+        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+            .then_some((4, 480)),
     }
 }
 
@@ -375,6 +449,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            uint_buffer: None,
         }) };
 }
 
@@ -496,8 +571,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
-            l;
+        let Lowering {
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+        } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
@@ -511,6 +587,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if let Some((user_data, dword)) = uint_buffer {
+            f.u64(8);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -521,7 +602,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(6);
         any = true;
     }
-    // (tag 7)
+    if let Some(cap) = rt_temporal_blend_cap_of(h) {
+        f.u64(7);
+        f.u32(cap.to_bits());
+        any = true;
+    }
     any |= super::sites::feed(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
