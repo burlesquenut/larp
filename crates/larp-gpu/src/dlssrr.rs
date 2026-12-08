@@ -551,22 +551,174 @@ fn take_hit_snap(vectors: This, depth: This) -> Option<ID3D12Resource> {
     Some(ring.remove(pos).snap)
 }
 
+struct PreTransPool {
+    size: [u32; 2],
+    textures: [ID3D12Resource; 4],
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for PreTransPool {}
+unsafe impl Sync for PreTransPool {}
+
+#[derive(Clone)]
+struct PreTransEntry {
+    color: usize,
+    depth: usize,
+    snap: ID3D12Resource,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for PreTransEntry {}
+unsafe impl Sync for PreTransEntry {}
+
+static PRE_TRANS_POOL: Mutex<Option<PreTransPool>> = Mutex::new(None);
+static PRE_TRANS_RING: Mutex<Vec<PreTransEntry>> = Mutex::new(Vec::new());
+static PRE_TRANS_NEXT: AtomicU32 = AtomicU32::new(0);
+
+fn transparency_wanted() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    let env_ok = *ENV.get_or_init(|| {
+        !std::env::var("LARP_DLSS_RR_TRANSPARENCY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
+    env_ok && wanted()
+}
+
+fn pre_trans_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
+    let mut slot = PRE_TRANS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_none_or(|p| p.size != size) {
+        let made = (|| -> windows::core::Result<[ID3D12Resource; 4]> {
+            Ok([
+                make_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, false)?,
+                make_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, false)?,
+                make_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, false)?,
+                make_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, false)?,
+            ])
+        })();
+        match made {
+            Ok(textures) => {
+                *slot = Some(PreTransPool { size, textures });
+            }
+            Err(e) => {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Relaxed) {
+                    tracing::warn!("DLSS-RR: ColorBeforeTransparency snapshot allocation failed ({e})");
+                }
+                return None;
+            }
+        }
+    }
+    let idx = (PRE_TRANS_NEXT.fetch_add(1, Relaxed) % 4) as usize;
+    Some(slot.as_ref()?.textures[idx].clone())
+}
+
+/// Snapshots the HDR scene colour target immediately before the first
+/// single-target forward/transparent draw (glass doors, windows, particles)
+/// bound with the G-buffer's depth target, for `DLSSD.ColorBeforeTransparency`
+/// and `DLSS.Input.Bias.Current.Color.Mask`.
+pub(crate) fn snapshot_before_transparency(list: &HostList, color: usize, depth: usize) {
+    if !transparency_wanted() || color == 0 || depth == 0 {
+        return;
+    }
+    {
+        let gbuf = GBUF_RING.lock().unwrap_or_else(|e| e.into_inner());
+        if !gbuf.iter().any(|e| e.depth == depth) {
+            return;
+        }
+    }
+    {
+        let ring = PRE_TRANS_RING.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.iter().any(|e| e.color == color && e.depth == depth) {
+            return;
+        }
+    }
+    let Some(texture) = crate::resource::host_resource(color as This) else { return };
+    let Some(depth_tex) = crate::resource::host_resource(depth as This) else { return };
+    let Some(host_texture) = crate::resource::host_copy(color as This) else { return };
+    let Some(layout) = list.layout_now(&host_texture) else { return };
+    // SAFETY: live D3D12 texture resources.
+    let (desc, ddesc) = unsafe { (texture.GetDesc(), depth_tex.GetDesc()) };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+        || desc.DepthOrArraySize != 1
+        || desc.MipLevels != 1
+        || desc.SampleDesc.Count != 1
+        || desc.Width != ddesc.Width
+        || desc.Height != ddesc.Height
+        || desc.Width == 0
+        || desc.Height == 0
+    {
+        return;
+    }
+    let size = [desc.Width as u32, desc.Height];
+    let Some(host) = crate::host::host() else { return };
+    let Some(snap) = pre_trans_texture(&host.device, size) else { return };
+    let [to, back] = crate::barriers::around(
+        texture,
+        crate::barriers::WHOLE,
+        layout,
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
+    // SAFETY: `snap` and `texture` are live and kept alive on `list` below.
+    unsafe {
+        list.list.ResourceBarrier(&[transition(&snap, REST_STATE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+        list.list.CopyResource(&snap, texture);
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+        list.list.ResourceBarrier(&[transition(&snap, D3D12_RESOURCE_STATE_COPY_DEST, REST_STATE)]);
+    }
+    list.keep(&snap);
+    list.hold(Box::new(host_texture));
+
+    let mut ring = PRE_TRANS_RING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = ring.iter_mut().find(|e| e.color == color && e.depth == depth) {
+        existing.snap = snap;
+    } else {
+        if ring.len() >= 8 {
+            ring.remove(0);
+        }
+        ring.push(PreTransEntry { color, depth, snap });
+    }
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            size = format_args!("{}x{}", size[0], size[1]),
+            "DLSS-RR: captured first pre-transparency HDR colour snapshot (DLSSD.ColorBeforeTransparency)"
+        );
+    }
+}
+
+fn take_before_transparency(color: This, depth: This) -> Option<ID3D12Resource> {
+    if !transparency_wanted() {
+        return None;
+    }
+    let (c, d) = (color as usize, depth as usize);
+    let mut ring = PRE_TRANS_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = ring.iter().rposition(|e| e.color == c && e.depth == d)?;
+    Some(ring.remove(pos).snap)
+}
+
 /// Resting state of our unpacked textures between dispatches (ready for NGX to read).
 const REST_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
 
-/// 11 views per dispatch (t0..t5 SRVs + u0..u4 UAVs) x 16 ring slots = 176 descriptors.
-const VIEWS_PER_PASS: u32 = 11;
+/// 14 views per dispatch (t0..t7 SRVs + u0..u5 UAVs) x 16 ring slots = 224 descriptors.
+const VIEWS_PER_PASS: u32 = 14;
 const RING_SLOTS: u32 = 16;
 const TOTAL_VIEWS: u32 = VIEWS_PER_PASS * RING_SLOTS;
 
+/// Opt-in analytic flat-mirror `GBuffer.SpecularMvec` (`LARP_DLSS_RR_SPEC_MV=1`).
+/// Off by default so DLSS-RR Preset F uses its native jitter- and curvature-aware
+/// virtual reflection reprojection from `GBuffer.Normals` + `Depth` +
+/// `DLSSD.SpecularHitDistance` + left-handed `WorldToViewMatrix` / `ViewToClipMatrix`.
 fn spec_mv_wanted() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
     let env_ok = *ENV.get_or_init(|| {
-        !std::env::var("LARP_DLSS_RR_SPEC_MV")
+        std::env::var("LARP_DLSS_RR_SPEC_MV")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     });
     env_ok && hit_distance_wanted()
 }
@@ -620,7 +772,7 @@ cbuffer Params : register(b0) {
     uint Width;
     uint Height;
     // bit 0: HasHit, bit 1: HasSpecMv, bit 2: HasCamera, bit 3: DepthInverted,
-    // bit 4: HasDepth, bit 5: GuideFilter, bit 6: UseEnvBrdf
+    // bit 4: HasDepth, bit 5: GuideFilter, bit 6: UseEnvBrdf, bit 7: HasPreTrans
     uint Flags;
     float _pad0;
     float2 MvScale;
@@ -647,12 +799,15 @@ Texture2D<float4> gRT2           : register(t2);
 Texture2D<float4> gHitSnap       : register(t3);
 Texture2D<float>  gDepth         : register(t4);
 Texture2D<float2> gMotionVectors : register(t5);
+Texture2D<float4> gColor         : register(t6);
+Texture2D<float4> gPreTrans      : register(t7);
 
 RWTexture2D<float4> gDiffuseAlbedo       : register(u0);
 RWTexture2D<float4> gSpecularAlbedo      : register(u1);
 RWTexture2D<float4> gNormalRoughness     : register(u2);
 RWTexture2D<float>  gSpecularHitDistance : register(u3);
 RWTexture2D<float2> gSpecularMvec        : register(u4);
+RWTexture2D<float>  gReactiveMask        : register(u5);
 
 float srgb_to_linear(float c) {
     return (c <= 0.04045f) ? (c / 12.92f) : pow(max((c + 0.055f) / 1.055f, 0.0f), 2.4f);
@@ -788,12 +943,16 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         spec = env_brdf_approx(f0, r_out, ndotv);
     }
 
-    // Glossy & semi-glossy SpecularHitDistance with 5x5 center-weighted hole-fill
-    // over the sparse half-res 0.25-spp RT reflection hitT buffer.
-    float hit_d = 0.0f;
-    if ((Flags & 1u) != 0u && r_out < 0.48f) {
+    // Depth- and normal-aware bilateral 5x5 SpecularHitDistance fill over the
+    // sparse half-res 0.25-spp RT reflection hitT buffer. Avoids both edge bleed
+    // (sky vs geometry) and the 0.0m contact-hit clamp cliff on grazing/polished
+    // surfaces whose roughness rises above 0.48.
+    float hit_d = 10000.0f;
+    if ((Flags & 1u) != 0u) {
         int2 half_max = int2(max(int(Width >> 1u) - 1, 0), max(int(Height >> 1u) - 1, 0));
+        int2 full_max = int2(int(Width) - 1, int(Height) - 1);
         int2 hc = clamp(int2(dtid.xy >> 1u), int2(0, 0), half_max);
+        float z_eps = valid_depth ? max(z_lin * 0.04f, 0.08f) : 1e9f;
         float geom_sum = 0.0f;
         float geom_w = 0.0f;
         float sky_w = 0.0f;
@@ -806,7 +965,21 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                 if (isfinite(raw_hit)) {
                     float d = abs(raw_hit);
                     if (d > 0.001f) {
-                        float w = 1.0f / (1.0f + 0.5f * float(dx * dx + dy * dy));
+                        float w = (dx == 0 && dy == 0) ? 4.0f : (1.0f / (1.0f + 0.5f * float(dx * dx + dy * dy)));
+                        if (valid_depth && (dx != 0 || dy != 0)) {
+                            int2 fq = clamp(q * 2, int2(0, 0), full_max);
+                            float dq = gDepth.Load(int3(fq, 0));
+                            float rzq = ((Flags & 8u) != 0u) ? dq : (1.0f - dq);
+                            if (rzq > 1e-6f && isfinite(rzq)) {
+                                float zq = (NearP * FarP) / (NearP + rzq * (FarP - NearP));
+                                float wz = saturate(1.0f - abs(zq - z_lin) / z_eps);
+                                float3 nq = decode_oct24(gRT1.Load(int3(fq, 0)));
+                                float wn = saturate((dot(n, nq) - 0.5f) / 0.5f);
+                                w *= (0.05f + 0.95f * wz * wn);
+                            } else {
+                                w *= 0.05f;
+                            }
+                        }
                         if (d >= 9000.0f) {
                             sky_w += w;
                         } else {
@@ -817,11 +990,26 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                 }
             }
         }
-        if (geom_w > 0.0f && geom_w >= sky_w * 0.4f) {
-            hit_d = clamp(geom_sum / geom_w, 0.0f, 10000.0f);
-        } else if (sky_w > 0.0f) {
+        if (geom_w > 0.0f && geom_w >= sky_w * 0.35f) {
+            hit_d = clamp(geom_sum / geom_w, 0.01f, 10000.0f);
+        } else {
             hit_d = 10000.0f;
         }
+    }
+
+    // Per-pixel transparency reactive mask from pre-transparency vs post-transparency
+    // HDR scene colour (0.0 on opaque pixels; ramps cleanly on glass/alpha reflections).
+    float react = 0.0f;
+    if ((Flags & 128u) != 0u) {
+        float3 c_after = gColor.Load(p).rgb;
+        float3 c_before = gPreTrans.Load(p).rgb;
+        float3 diff = abs(c_after - c_before);
+        float peak_diff = max(diff.x, max(diff.y, diff.z));
+        float peak_col = max(
+            max(c_after.x, max(c_after.y, c_after.z)),
+            max(c_before.x, max(c_before.y, c_before.z))
+        );
+        react = saturate((peak_diff / (peak_col + 0.05f) - 0.03f) * 1.6f);
     }
 
     // Analytic GBuffer.SpecularMvec: virtual-reflection-point reprojection using
@@ -874,6 +1062,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     gNormalRoughness[dtid.xy]     = float4(n_out, r_out);
     gSpecularHitDistance[dtid.xy] = hit_d;
     gSpecularMvec[dtid.xy]        = spec_mv_raw;
+    gReactiveMask[dtid.xy]        = react;
 }
 "#;
 
@@ -893,6 +1082,7 @@ struct UnpackTargets {
     normal_roughness: ID3D12Resource,
     hit_distance: ID3D12Resource,
     spec_mvec: ID3D12Resource,
+    reactive_mask: ID3D12Resource,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -927,17 +1117,17 @@ impl Pass {
         let ranges = [
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: 6,
+                NumDescriptors: 8,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
                 OffsetInDescriptorsFromTableStart: 0,
             },
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                NumDescriptors: 5,
+                NumDescriptors: 6,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
-                OffsetInDescriptorsFromTableStart: 6,
+                OffsetInDescriptorsFromTableStart: 8,
             },
         ];
         let params = [
@@ -1005,6 +1195,7 @@ impl Pass {
                 normal_roughness: make_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, true)?,
                 hit_distance: make_texture(device, size, DXGI_FORMAT_R16_FLOAT, true)?,
                 spec_mvec: make_texture(device, size, DXGI_FORMAT_R16G16_FLOAT, true)?,
+                reactive_mask: make_texture(device, size, DXGI_FORMAT_R8_UNORM, true)?,
             })
         })();
         match made {
@@ -1013,7 +1204,7 @@ impl Pass {
                 *slot = Some(arc.clone());
                 tracing::info!(
                     size = format_args!("{}x{}", size[0], size[1]),
-                    "DLSS-RR: unpacked G-buffer + SpecularHitDistance + SpecularMvec textures created (3x RGBA16F + R16F + RG16F)"
+                    "DLSS-RR: unpacked G-buffer + SpecularHitDistance + SpecularMvec + ReactiveMask textures created"
                 );
                 Some(arc)
             }
@@ -1032,14 +1223,19 @@ pub(crate) struct Unpacked {
     pub normal_roughness: *mut c_void,
     pub hit_distance: Option<*mut c_void>,
     pub spec_mvec: Option<*mut c_void>,
+    pub before_transparency: Option<*mut c_void>,
+    pub reactive_mask: Option<*mut c_void>,
+    _hold_pre_trans: Option<ID3D12Resource>,
     _hold: Arc<UnpackTargets>,
 }
 
-/// Unpacks the title's G-buffer (`RT0..RT2`), `SpecularHitDistance` snapshot,
-/// and analytic `GBuffer.SpecularMvec` on `list`, immediately before DLSS-RR evaluation.
+/// Unpacks the title's G-buffer (`RT0..RT2`), bilateral `SpecularHitDistance`,
+/// pre-transparency reactive mask, and optional analytic `SpecularMvec`
+/// on `list`, immediately before DLSS-RR evaluation.
 pub(crate) fn unpack(
     list: &HostList,
     state: &mut crate::draw::State,
+    color: This,
     vectors: This,
     depth: This,
     render: [u32; 2],
@@ -1057,12 +1253,13 @@ pub(crate) fn unpack(
         }
         return None;
     };
-    let (Some(rt0), Some(rt1), Some(rt2), Some(depth_res), Some(mv_res)) = (
+    let (Some(rt0), Some(rt1), Some(rt2), Some(depth_res), Some(mv_res), Some(color_res)) = (
         crate::dlss::input_resource(list, t_rt0),
         crate::dlss::input_resource(list, t_rt1),
         crate::dlss::input_resource(list, t_rt2),
         crate::resource::host_resource(depth),
         crate::resource::host_resource(vectors),
+        crate::resource::host_resource(color),
     ) else {
         return None;
     };
@@ -1071,6 +1268,9 @@ pub(crate) fn unpack(
     let targets = pass.targets(&host.device, render)?;
     let hit_snap = take_hit_snap(vectors, depth);
     let has_hit = hit_snap.is_some();
+    let pre_trans = take_before_transparency(color, depth);
+    let has_pre_trans = pre_trans.is_some()
+        && unsafe { color_res.GetDesc().Format == DXGI_FORMAT_R16G16B16A16_FLOAT };
     let has_camera = view.inv_sx.is_finite()
         && view.inv_sy.is_finite()
         && view.near.is_finite()
@@ -1118,6 +1318,7 @@ pub(crate) fn unpack(
     let uav_rgba16f = uav_desc(DXGI_FORMAT_R16G16B16A16_FLOAT);
     let uav_r16f = uav_desc(DXGI_FORMAT_R16_FLOAT);
     let uav_rg16f = uav_desc(DXGI_FORMAT_R16G16_FLOAT);
+    let uav_r8 = uav_desc(DXGI_FORMAT_R8_UNORM);
     let l = &list.list;
     crate::cardzones::own(list, "layer: DLSS-RR G-buffer unpack");
     let flags = u32::from(has_hit)
@@ -1126,7 +1327,8 @@ pub(crate) fn unpack(
         | (u32::from(view.depth_inverted) << 3)
         | (u32::from(depth_fmt.is_some()) << 4)
         | (u32::from(guide_filter_wanted()) << 5)
-        | (u32::from(env_brdf_wanted()) << 6);
+        | (u32::from(env_brdf_wanted()) << 6)
+        | (u32::from(has_pre_trans) << 7);
     let constants: [u32; 40] = [
         render[0],
         render[1],
@@ -1172,22 +1374,33 @@ pub(crate) fn unpack(
         let depth_srv_res = if depth_fmt.is_some() { depth_res } else { rt2 };
         host.device.CreateShaderResourceView(depth_srv_res, Some(&srv_depth), cpu(4));
         host.device.CreateShaderResourceView(mv_res, Some(&srv_mv), cpu(5));
-        host.device.CreateUnorderedAccessView(&targets.diffuse, None::<&ID3D12Resource>, Some(&uav_rgba16f), cpu(6));
-        host.device.CreateUnorderedAccessView(&targets.specular, None::<&ID3D12Resource>, Some(&uav_rgba16f), cpu(7));
+        if has_pre_trans {
+            host.device.CreateShaderResourceView(color_res, Some(&srv_rgba16f), cpu(6));
+            if let Some(pt) = pre_trans.as_ref() {
+                host.device.CreateShaderResourceView(pt, Some(&srv_rgba16f), cpu(7));
+            }
+        } else {
+            host.device.CreateShaderResourceView(rt2, Some(&srv_unorm), cpu(6));
+            host.device.CreateShaderResourceView(rt2, Some(&srv_unorm), cpu(7));
+        }
+        host.device.CreateUnorderedAccessView(&targets.diffuse, None::<&ID3D12Resource>, Some(&uav_rgba16f), cpu(8));
+        host.device.CreateUnorderedAccessView(&targets.specular, None::<&ID3D12Resource>, Some(&uav_rgba16f), cpu(9));
         host.device.CreateUnorderedAccessView(
             &targets.normal_roughness,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(8),
+            cpu(10),
         );
-        host.device.CreateUnorderedAccessView(&targets.hit_distance, None::<&ID3D12Resource>, Some(&uav_r16f), cpu(9));
-        host.device.CreateUnorderedAccessView(&targets.spec_mvec, None::<&ID3D12Resource>, Some(&uav_rg16f), cpu(10));
+        host.device.CreateUnorderedAccessView(&targets.hit_distance, None::<&ID3D12Resource>, Some(&uav_r16f), cpu(11));
+        host.device.CreateUnorderedAccessView(&targets.spec_mvec, None::<&ID3D12Resource>, Some(&uav_rg16f), cpu(12));
+        host.device.CreateUnorderedAccessView(&targets.reactive_mask, None::<&ID3D12Resource>, Some(&uav_r8), cpu(13));
         l.ResourceBarrier(&[
             transition(&targets.diffuse, REST_STATE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             transition(&targets.specular, REST_STATE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             transition(&targets.normal_roughness, REST_STATE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             transition(&targets.hit_distance, REST_STATE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             transition(&targets.spec_mvec, REST_STATE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            transition(&targets.reactive_mask, REST_STATE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         ]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
@@ -1201,11 +1414,20 @@ pub(crate) fn unpack(
             transition(&targets.normal_roughness, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST_STATE),
             transition(&targets.hit_distance, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST_STATE),
             transition(&targets.spec_mvec, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST_STATE),
+            transition(&targets.reactive_mask, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST_STATE),
         ]);
     }
     if let Some(snap) = hit_snap {
         list.keep(&snap);
     }
+    let before_transparency = if has_pre_trans {
+        pre_trans.as_ref().map(|pt| {
+            list.keep(pt);
+            pt.as_raw()
+        })
+    } else {
+        None
+    };
     list.hold(Box::new(targets.clone()));
     state.after_foreign(list);
     if UNPACKED_COUNT.fetch_add(1, Relaxed) == 0 {
@@ -1213,6 +1435,7 @@ pub(crate) fn unpack(
             render = format_args!("{}x{}", render[0], render[1]),
             has_hit_distance = has_hit,
             has_spec_mvec = has_spec_mv,
+            has_pre_trans,
             has_env_brdf = has_camera,
             "DLSS-RR: first G-buffer unpack pass recorded"
         );
@@ -1222,7 +1445,7 @@ pub(crate) fn unpack(
         if !HIT_BOUND.swap(true, Relaxed) {
             tracing::info!(
                 render = format_args!("{}x{}", render[0], render[1]),
-                "DLSS-RR: first SpecularHitDistance bound to NGX (5x5 filtered, roughness < 0.55)"
+                "DLSS-RR: first bilateral SpecularHitDistance bound to NGX"
             );
         }
     }
@@ -1231,7 +1454,16 @@ pub(crate) fn unpack(
         if !SMV_BOUND.swap(true, Relaxed) {
             tracing::info!(
                 render = format_args!("{}x{}", render[0], render[1]),
-                "DLSS-RR: first analytic GBuffer.SpecularMvec bound to NGX"
+                "DLSS-RR: first analytic SpecularMvec bound to NGX"
+            );
+        }
+    }
+    if before_transparency.is_some() {
+        static PT_BOUND: AtomicBool = AtomicBool::new(false);
+        if !PT_BOUND.swap(true, Relaxed) {
+            tracing::info!(
+                render = format_args!("{}x{}", render[0], render[1]),
+                "DLSS-RR: first ColorBeforeTransparency + ReactiveMask bound to NGX"
             );
         }
     }
@@ -1241,6 +1473,9 @@ pub(crate) fn unpack(
         normal_roughness: targets.normal_roughness.as_raw(),
         hit_distance: has_hit.then(|| targets.hit_distance.as_raw()),
         spec_mvec: has_spec_mv.then(|| targets.spec_mvec.as_raw()),
+        before_transparency,
+        reactive_mask: has_pre_trans.then(|| targets.reactive_mask.as_raw()),
+        _hold_pre_trans: pre_trans,
         _hold: targets,
     })
 }

@@ -2732,6 +2732,8 @@ impl State {
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         if self.targets.len() == 6 && self.depth != 0 && crate::dlssrr::wanted() {
             crate::dlssrr::note_mrt(&self.targets, self.depth);
+        } else if self.targets.len() == 1 && self.depth != 0 && crate::dlssrr::wanted() {
+            crate::dlssrr::snapshot_before_transparency(list, self.targets[0], self.depth);
         }
         // SAFETY: an open list; the views were just made.
         unsafe {

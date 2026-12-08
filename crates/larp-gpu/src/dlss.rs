@@ -1741,7 +1741,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
-    let (title_depth, title_vectors) = (depth, vectors);
+    let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
@@ -1768,8 +1768,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let fov: f32 = read(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
         let rr_inputs = if ngx.rr_available {
-            crate::dlssfg::current_view_frame(planes, fov, depth_inverted).and_then(|vf| {
-                crate::dlssrr::unpack(list, state, title_vectors, title_depth, render, scale, reset, &vf)
+            crate::dlssfg::current_view_frame(planes, fov, depth_inverted, render).and_then(|vf| {
+                crate::dlssrr::unpack(list, state, title_color, title_vectors, title_depth, render, scale, reset, &vf)
                     .map(|unpacked| (unpacked, vf.world_to_view, vf.view_to_clip))
             })
         } else {
@@ -1907,11 +1907,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             if let (Some((unpacked, _, _)), Some((w2v, v2c))) = (&rr_inputs, &rr_mats) {
                 let hit_ptr = unpacked.hit_distance.unwrap_or(std::ptr::null_mut());
                 let spec_mv_ptr = unpacked.spec_mvec.unwrap_or(std::ptr::null_mut());
+                let pre_trans_ptr = unpacked.before_transparency.unwrap_or(std::ptr::null_mut());
+                let after_trans_ptr = if unpacked.before_transparency.is_some() { color } else { std::ptr::null_mut() };
+                let react_ptr = unpacked.reactive_mask.unwrap_or(std::ptr::null_mut());
                 map.set_resource(c"DLSS.Input.DiffuseAlbedo", unpacked.diffuse);
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", unpacked.specular);
                 map.set_resource(c"GBuffer.Normals", unpacked.normal_roughness);
                 map.set_resource(c"DLSSD.SpecularHitDistance", hit_ptr);
+                map.set_resource(c"MotionVectorsReflection", spec_mv_ptr);
                 map.set_resource(c"GBuffer.SpecularMvec", spec_mv_ptr);
+                map.set_resource(c"DLSSD.ColorBeforeTransparency", pre_trans_ptr);
+                map.set_resource(c"DLSSD.ColorAfterTransparency", after_trans_ptr);
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", react_ptr);
                 let mut kept = feature.camera.lock().unwrap_or_else(|e| e.into_inner());
                 *kept = [*w2v, *v2c];
                 map.set_pointer(c"WorldToViewMatrix", kept[0].as_ptr().cast());

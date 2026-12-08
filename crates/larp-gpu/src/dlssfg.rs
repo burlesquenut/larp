@@ -1148,27 +1148,68 @@ impl ViewFrame {
 
 /// The current frame's camera frame (`WorldToView`, `ViewToClip`, and view-ray
 /// basis) for DLSS-RR, derived from the title's live camera record.
+///
+/// Uses exact render-target aspect (`render[0] / render[1]`, matching
+/// [`StreamlineProjection`]) so padded 16-pixel render grids (e.g. `1920x1088`)
+/// do not drift off-center, and DirectX left-handed `+Z` view space
+/// (`ViewSpace.z > 0`, `to_clip[2][3] = +1.0`) unless `LARP_DLSS_RR_RH=1`.
 pub(crate) fn current_view_frame(
     planes: [f32; 2],
     fov: f32,
     depth_inverted: bool,
+    render: [u32; 2],
 ) -> Option<ViewFrame> {
     let camera = CAMERA_SOURCE.get()?()?;
     let view = View::of_params(&camera, planes, fov, depth_inverted)?;
+    let aspect = if render[0] > 0 && render[1] > 0 {
+        f64::from(render[0]) / f64::from(render[1])
+    } else {
+        f64::from(view.aspect)
+    };
+    let fov_f64 = f64::from(view.fov);
+    let sy = 1.0 / (fov_f64 * 0.5).tan();
+    let sx = sy / aspect;
+    let (near, far) = (f64::from(view.near), f64::from(view.far));
+    static USE_RH: OnceLock<bool> = OnceLock::new();
+    let use_rh = *USE_RH.get_or_init(|| std::env::var("LARP_DLSS_RR_RH").as_deref() == Ok("1"));
+    let (from_world, to_clip) = if use_rh {
+        let (a, b) = if depth_inverted {
+            (near / (far - near), near * far / (far - near))
+        } else {
+            (far / (near - far), near * far / (near - far))
+        };
+        let tc = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
+        (view.from_world, tc)
+    } else {
+        // Flip view-space Z (`forward = -back`) and projection row 2 together:
+        // leaves `WorldToView * ViewToClip` (NDC & depth) identical while giving
+        // DirectX / NVIDIA Streamline left-handed `+Z` view space (`ViewSpace.z > 0`).
+        let mut fw = view.from_world;
+        for row in &mut fw {
+            row[2] = -row[2];
+        }
+        let (a, b) = if depth_inverted {
+            (-near / (far - near), near * far / (far - near))
+        } else {
+            (far / (far - near), -near * far / (far - near))
+        };
+        let tc = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]];
+        (fw, tc)
+    };
     Some(ViewFrame {
-        world_to_view: single(&view.from_world),
-        view_to_clip: single(&view.to_clip),
+        world_to_view: single(&from_world),
+        view_to_clip: single(&to_clip),
         cam_right: [view.to_world[0][0] as f32, view.to_world[0][1] as f32, view.to_world[0][2] as f32],
         cam_up: [view.to_world[1][0] as f32, view.to_world[1][1] as f32, view.to_world[1][2] as f32],
         cam_back: [view.to_world[2][0] as f32, view.to_world[2][1] as f32, view.to_world[2][2] as f32],
-        inv_sx: view.from_clip[0][0] as f32,
-        inv_sy: view.from_clip[1][1] as f32,
+        inv_sx: (1.0 / sx) as f32,
+        inv_sy: (1.0 / sy) as f32,
         near: view.near,
         far: view.far,
         depth_inverted,
         cam_pos: [view.to_world[3][0], view.to_world[3][1], view.to_world[3][2]],
-        from_world_f64: view.from_world,
-        to_clip_f64: view.to_clip,
+        from_world_f64: from_world,
+        to_clip_f64: to_clip,
     })
 }
 
