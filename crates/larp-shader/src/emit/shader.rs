@@ -5,6 +5,17 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+thread_local! {
+    static RT_TEMPORAL_CAP: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn with_rt_temporal_cap<R>(cap: Option<f32>, f: impl FnOnce() -> R) -> R {
+    let was = RT_TEMPORAL_CAP.replace(cap);
+    let r = f();
+    RT_TEMPORAL_CAP.set(was);
+    r
+}
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -800,8 +811,20 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let rt_cap = RT_TEMPORAL_CAP.get();
         if passes != 0 {
             self.m.optimise(passes);
+        }
+        let adjusted = if let Some(cap) = rt_cap {
+            let n = self.m.cap_rt_temporal_resolve(cap);
+            if n > 0 && passes != 0 {
+                self.m.optimise(passes);
+            }
+            n
+        } else {
+            0
+        };
+        if passes != 0 || adjusted > 0 {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

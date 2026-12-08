@@ -913,6 +913,24 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    let rr_restart_needed = match def.target {
+        Target::DlssRr => {
+            let eff = |p: Pick| p.is_some_and(|i| def.choices[i].value >= 0.5);
+            eff(opt.wanted) != eff(opt.running)
+        }
+        Target::DlssRrPreset => {
+            let eff = |p: Pick| p.map_or(6.0, |i| def.choices[i].value);
+            (eff(opt.wanted) - eff(opt.running)).abs() > 1e-4
+        }
+        Target::DlssRrRtDenoiser => {
+            let eff = |p: Pick| p.map_or(1.0, |i| def.choices[i].value);
+            (eff(opt.wanted) - eff(opt.running)).abs() > 1e-4
+        }
+        _ => false,
+    };
+    if rr_restart_needed {
+        s.menu.note = Some(larp_core::i18n::text("menu.note.rr_restart").to_owned());
+    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.

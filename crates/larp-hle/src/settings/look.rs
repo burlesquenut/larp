@@ -112,6 +112,16 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
+            (
+                "look.section.ray_reconstruction",
+                &[
+                    "dlss_rr",
+                    "dlss_rr_preset",
+                    "dlss_rr_hit_distance",
+                    "dlss_rr_rt_denoiser",
+                    "dlss_rr_shadow_denoiser",
+                ],
+            ),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
     ),
@@ -919,11 +929,25 @@ fn upscaler_on(s: &State) -> bool {
     opt_of(s, "upscaler").and_then(value_of).is_none_or(|v| v != 0.0)
 }
 
+/// Whether DLSS Ray Reconstruction is enabled (chosen or fixed by env).
+fn dlss_rr_on(s: &State) -> bool {
+    opt_of(s, "dlss_rr")
+        .and_then(value_of)
+        .is_some_and(|v| v >= 0.5)
+}
+
 /// Whether the option does nothing as the others stand.
 fn unused(s: &State, opt: &super::Opt) -> bool {
     match opt.def.key {
         "scaling_mode" => upscaler_on(s),
         "upscaler_mode" => !upscaler_on(s),
+        "dlss_rr" => opt_of(s, "upscaler")
+            .and_then(value_of)
+            .is_some_and(|v| v != 1.0),
+        "dlss_rr_preset"
+        | "dlss_rr_hit_distance"
+        | "dlss_rr_rt_denoiser"
+        | "dlss_rr_shadow_denoiser" => !dlss_rr_on(s),
         _ => false,
     }
 }

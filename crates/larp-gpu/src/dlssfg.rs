@@ -1030,6 +1030,10 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        Self::of_params(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    fn of_params(camera: &Camera, planes: [f32; 2], input_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1052,9 +1056,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(input_fov))) {
             return None;
         }
         let to_world = [
@@ -1073,7 +1077,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -1094,6 +1098,78 @@ impl View {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
     }
+}
+
+/// The current frame's camera matrices and ray basis for DLSS-RR,
+/// derived from the title's live camera record on the dispatch thread.
+#[derive(Clone, Copy)]
+pub(crate) struct ViewFrame {
+    pub world_to_view: [[f32; 4]; 4],
+    pub view_to_clip: [[f32; 4]; 4],
+    pub cam_right: [f32; 3],
+    pub cam_up: [f32; 3],
+    pub cam_back: [f32; 3],
+    pub inv_sx: f32,
+    pub inv_sy: f32,
+    pub near: f32,
+    pub far: f32,
+    pub depth_inverted: bool,
+    cam_pos: [f64; 3],
+    from_world_f64: M4,
+    to_clip_f64: M4,
+}
+
+impl ViewFrame {
+    /// Camera-relative transform (in `f64`, cast to `f32`) taking a point expressed
+    /// as an offset from `self`'s camera origin (`P_world - self.cam_pos`) into
+    /// `prev`'s unjittered clip space. Avoids large-world-coordinate cancellation.
+    pub(crate) fn cam_rel_to_prev_clip(&self, prev: &ViewFrame) -> [[f32; 4]; 4] {
+        let d = [
+            self.cam_pos[0] - prev.cam_pos[0],
+            self.cam_pos[1] - prev.cam_pos[1],
+            self.cam_pos[2] - prev.cam_pos[2],
+        ];
+        let pf = &prev.from_world_f64;
+        // Row-vector transform: `(rel + d) * prev_rot`.
+        let rel_to_prev_view: M4 = [
+            [pf[0][0], pf[0][1], pf[0][2], 0.0],
+            [pf[1][0], pf[1][1], pf[1][2], 0.0],
+            [pf[2][0], pf[2][1], pf[2][2], 0.0],
+            [
+                d[0] * pf[0][0] + d[1] * pf[1][0] + d[2] * pf[2][0],
+                d[0] * pf[0][1] + d[1] * pf[1][1] + d[2] * pf[2][1],
+                d[0] * pf[0][2] + d[1] * pf[1][2] + d[2] * pf[2][2],
+                1.0,
+            ],
+        ];
+        single(&mul(&rel_to_prev_view, &prev.to_clip_f64))
+    }
+}
+
+/// The current frame's camera frame (`WorldToView`, `ViewToClip`, and view-ray
+/// basis) for DLSS-RR, derived from the title's live camera record.
+pub(crate) fn current_view_frame(
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<ViewFrame> {
+    let camera = CAMERA_SOURCE.get()?()?;
+    let view = View::of_params(&camera, planes, fov, depth_inverted)?;
+    Some(ViewFrame {
+        world_to_view: single(&view.from_world),
+        view_to_clip: single(&view.to_clip),
+        cam_right: [view.to_world[0][0] as f32, view.to_world[0][1] as f32, view.to_world[0][2] as f32],
+        cam_up: [view.to_world[1][0] as f32, view.to_world[1][1] as f32, view.to_world[1][2] as f32],
+        cam_back: [view.to_world[2][0] as f32, view.to_world[2][1] as f32, view.to_world[2][2] as f32],
+        inv_sx: view.from_clip[0][0] as f32,
+        inv_sy: view.from_clip[1][1] as f32,
+        near: view.near,
+        far: view.far,
+        depth_inverted,
+        cam_pos: [view.to_world[3][0], view.to_world[3][1], view.to_world[3][2]],
+        from_world_f64: view.from_world,
+        to_clip_f64: view.to_clip,
+    })
 }
 
 /// A list of ours and its allocator, our fence's value behind its last
@@ -2754,5 +2830,68 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod view_frame_tests {
+    use super::{Camera, View, ViewFrame, single};
+
+    fn make_vf(pos: [f32; 3], depth_inverted: bool) -> ViewFrame {
+        let cam = Camera {
+            matrix: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [pos[0], pos[1], pos[2], 1.0],
+            ],
+            near: 0.1,
+            far: 1000.0,
+            fov_degrees: 90.0,
+            aspect: 1.0,
+        };
+        let fov = 90.0f32.to_radians();
+        let view = View::of_params(&cam, [0.1, 1000.0], fov, depth_inverted).expect("valid view");
+        ViewFrame {
+            world_to_view: single(&view.from_world),
+            view_to_clip: single(&view.to_clip),
+            cam_right: [view.to_world[0][0] as f32, view.to_world[0][1] as f32, view.to_world[0][2] as f32],
+            cam_up: [view.to_world[1][0] as f32, view.to_world[1][1] as f32, view.to_world[1][2] as f32],
+            cam_back: [view.to_world[2][0] as f32, view.to_world[2][1] as f32, view.to_world[2][2] as f32],
+            inv_sx: view.from_clip[0][0] as f32,
+            inv_sy: view.from_clip[1][1] as f32,
+            near: view.near,
+            far: view.far,
+            depth_inverted,
+            cam_pos: [view.to_world[3][0], view.to_world[3][1], view.to_world[3][2]],
+            from_world_f64: view.from_world,
+            to_clip_f64: view.to_clip,
+        }
+    }
+
+    fn project_rel(m: &[[f32; 4]; 4], rel: [f32; 3]) -> [f32; 2] {
+        let x = rel[0] * m[0][0] + rel[1] * m[1][0] + rel[2] * m[2][0] + m[3][0];
+        let y = rel[0] * m[0][1] + rel[1] * m[1][1] + rel[2] * m[2][1] + m[3][1];
+        let w = rel[0] * m[0][3] + rel[1] * m[1][3] + rel[2] * m[2][3] + m[3][3];
+        [x / w, y / w]
+    }
+
+    #[test]
+    fn cam_rel_to_prev_clip_reprojects_parallax_with_large_world_coords() {
+        // Large world coordinates (~50 km) to verify f64 camera-relative cancellation.
+        let prev = make_vf([50_000.0, 20.0, -30_000.0], true);
+        let curr = make_vf([50_002.0, 20.0, -30_000.0], true); // camera moved +2m right
+        let m = curr.cam_rel_to_prev_clip(&prev);
+
+        // Stationary point directly ahead at z = 10m in curr frame was at x = +2m, z = 10m in prev frame.
+        // With 90 deg FOV, aspect 1 (sx = 1), prev NDC x = +2 / 10 = +0.2.
+        let ndc_surf = project_rel(&m, [0.0, 0.0, -10.0]);
+        assert!((ndc_surf[0] - 0.2).abs() < 1e-5, "got {ndc_surf:?}");
+        assert!(ndc_surf[1].abs() < 1e-5, "got {ndc_surf:?}");
+
+        // Virtual reflection point 10m behind the surface (total 20m ahead) has half the parallax (+0.1).
+        let ndc_virt = project_rel(&m, [0.0, 0.0, -20.0]);
+        assert!((ndc_virt[0] - 0.1).abs() < 1e-5, "got {ndc_virt:?}");
+        assert!(ndc_virt[1].abs() < 1e-5, "got {ndc_virt:?}");
     }
 }

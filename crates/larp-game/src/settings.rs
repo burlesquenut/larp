@@ -36,6 +36,18 @@ pub enum Target {
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
+    /// NVIDIA DLSS Ray Reconstruction (`larp_gpu::dlssrr`): 0 off, 1 on.
+    DlssRr,
+    /// DLSS Ray Reconstruction model preset (`larp_gpu::dlssrr`): 1 = A .. 6 = F.
+    DlssRrPreset,
+    /// DLSS-RR `DLSSD.SpecularHitDistance` capture (`larp_gpu::dlssrr`): 0 off, 1 on.
+    DlssRrHitDistance,
+    /// Opaque RT reflection temporal denoiser mode under DLSS-RR (`larp_gpu::dlssrr`):
+    /// 1.0 stock, 0.75 capped blend, 0.0 raw.
+    DlssRrRtDenoiser,
+    /// Spatial shadow mask denoiser bypass under DLSS-RR (`larp_gpu::dlssrr`):
+    /// 0.0 stock (`0ea6fac38d096770` runs), 1.0 bypass (live toggle).
+    DlssRrShadowDenoiser,
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -74,6 +86,11 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+            Target::DlssRr => Some("off"),
+            Target::DlssRrPreset => Some("F"),
+            Target::DlssRrHitDistance => Some("on"),
+            Target::DlssRrRtDenoiser => Some("stock"),
+            Target::DlssRrShadowDenoiser => Some("stock"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -97,6 +114,11 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::DlssRr
+            | Target::DlssRrPreset
+            | Target::DlssRrHitDistance
+            | Target::DlssRrRtDenoiser
+            | Target::DlssRrShadowDenoiser
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -355,6 +377,63 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "dlss_rr",
+        page: Page::Picture,
+        label: "DLSS Ray Reconstruction",
+        about: "NVIDIA DLSS Ray Reconstruction (nvngx_dlssd.dll, RTX GPUs with DLSS). Replaces DLSS-SR with AI ray denoising using G-buffer normals, roughness, albedo and specular hit distance. Restart the game after changing.",
+        target: Target::DlssRr,
+        choices: SWITCH,
+        when: When::Start("restart the game for DLSS Ray Reconstruction changes to take effect"),
+        env: Some("LARP_DLSS_RR"),
+    },
+    Setting {
+        key: "dlss_rr_preset",
+        page: Page::Picture,
+        label: "RR model preset",
+        about: "DLSS Ray Reconstruction model preset (F = DLSS 4.5 2nd-gen Transformer, recommended; E / D = earlier Transformer presets). Restart the game after changing.",
+        target: Target::DlssRrPreset,
+        choices: &[
+            c("F", 6.0),
+            c("E", 5.0),
+            c("D", 4.0),
+            c("C", 3.0),
+            c("B", 2.0),
+            c("A", 1.0),
+        ],
+        when: When::Start("restart the game for Ray Reconstruction preset changes to take effect"),
+        env: Some("LARP_DLSS_RR_PRESET"),
+    },
+    Setting {
+        key: "dlss_rr_hit_distance",
+        page: Page::Picture,
+        label: "RR specular hit distance",
+        about: "Feeds the title's ray-traced reflection hit distance (DLSSD.SpecularHitDistance) into DLSS Ray Reconstruction for sharper, parallax-stable puddle and mirror reflections. Takes effect immediately.",
+        target: Target::DlssRrHitDistance,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_DLSS_RR_HIT_DIST"),
+    },
+    Setting {
+        key: "dlss_rr_rt_denoiser",
+        page: Page::Picture,
+        label: "RR RT reflection denoiser",
+        about: "How the title's opaque RT reflection temporal pass runs before DLSS-RR: stock, blend 0.75, blend 0.50 (shorter history), or raw (bypassed). Restart the game after changing.",
+        target: Target::DlssRrRtDenoiser,
+        choices: &[c("stock", 1.0), c("blend 0.75", 0.75), c("blend 0.50", 0.50), c("raw", 0.0)],
+        when: When::Start("restart the game for RT reflection denoiser changes to take effect"),
+        env: Some("LARP_DLSS_RR_RT_BLEND"),
+    },
+    Setting {
+        key: "dlss_rr_shadow_denoiser",
+        page: Page::Picture,
+        label: "RR shadow denoiser",
+        about: "How the title's spatial 3x3 shadow mask filter (DenoiseShadowMaskLDSPacked) runs before DLSS-RR: stock, or bypass to feed unblurred checkerboard shadow rays to DLSS-RR. Takes effect immediately.",
+        target: Target::DlssRrShadowDenoiser,
+        choices: &[c("stock", 0.0), c("bypass", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_RR_SHADOW_DENOISER"),
     },
     Setting {
         key: "hud_placement",

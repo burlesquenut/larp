@@ -476,6 +476,139 @@ impl Module {
         }
     }
 
+    /// For `LARP_DLSS_RR`: adjusts the title's opaque RT reflection temporal
+    /// history blend `FMad(history - current, history_weight, current)` (where
+    /// `history_weight` derives from `FMax(0.25, ...)`):
+    /// - `cap <= 0.0`: replaces the `FMad`s with `current` directly (raw 1-frame
+    ///   input; `drop_dead` strips the unused history gathers).
+    /// - `0.0 < cap < 1.0`: clamps `history_weight` via `FMin(weight, cap)`
+    ///   (e.g. `0.75` = ~4 frames of parallax-reprojected accumulation so
+    ///   half-res 0.25-spp rays reach ~1.0 spp without 31-frame lag/smearing).
+    pub(crate) fn cap_rt_temporal_resolve(&mut self, cap: f32) -> usize {
+        let (Some(&bin_f32), Some(&ter_f32)) = (
+            self.func_ids.get("dx.op.binary.f32"),
+            self.func_ids.get("dx.op.tertiary.f32"),
+        ) else {
+            return 0;
+        };
+        let is_i32 = |consts: &[(Ty, Const)], v: V, want: i64| {
+            matches!(v, V::Const(c) if matches!(consts.get(c as usize), Some((_, Const::Int(k))) if *k == want))
+        };
+        let is_f32_bits = |consts: &[(Ty, Const)], v: V, want: u32| {
+            matches!(v, V::Const(c) if matches!(consts.get(c as usize), Some((_, Const::Float(b))) if *b == want))
+        };
+        let mut weights = std::collections::HashSet::new();
+        for (i, inst) in self.insts.iter().enumerate() {
+            if let Op::Call(f, args) = &inst.op
+                && *f == bin_f32
+                && args.len() == 3
+                && is_i32(&self.consts, args[0], 35)
+                && (is_f32_bits(&self.consts, args[1], 0x3E80_0000)
+                    || is_f32_bits(&self.consts, args[2], 0x3E80_0000))
+            {
+                weights.insert(V::Inst(i as u32));
+            }
+        }
+        if weights.is_empty() {
+            return 0;
+        }
+        loop {
+            let before = weights.len();
+            for (i, inst) in self.insts.iter().enumerate() {
+                let propagate = match &inst.op {
+                    Op::Select(_, a, b) => weights.contains(a) || weights.contains(b),
+                    Op::Cast(Cast::Bitcast, x) => weights.contains(x),
+                    Op::Phi(arms) => arms.iter().any(|(v, _)| weights.contains(v)),
+                    _ => false,
+                };
+                if propagate {
+                    weights.insert(V::Inst(i as u32));
+                }
+            }
+            if weights.len() == before {
+                break;
+            }
+        }
+        if cap <= 0.0 {
+            let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+            let mut replaced = 0usize;
+            for (i, inst) in self.insts.iter().enumerate() {
+                if let Op::Call(f, args) = &inst.op
+                    && *f == ter_f32
+                    && args.len() == 4
+                    && is_i32(&self.consts, args[0], 46)
+                    && (weights.contains(&args[1]) || weights.contains(&args[2]))
+                {
+                    repl[i] = Some(args[3]);
+                    replaced += 1;
+                }
+            }
+            if replaced == 0 {
+                return 0;
+            }
+            for blk in &mut self.blocks {
+                if let Some(Term::CondBr(c, t, f)) = blk.term {
+                    blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                }
+            }
+            let (blocks, insts) = (&self.blocks, &mut self.insts);
+            for blk in blocks {
+                for &i in blk.phis.iter().chain(&blk.body) {
+                    map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                }
+            }
+            return replaced;
+        }
+
+        // Clamp mode (`0.0 < cap < 1.0`): insert `FMin(weight, cap)` right before
+        // each matched `FMad` in its block (reusing one clamp per `(block, weight)`).
+        let op_fmin = self.i32(36);
+        let c_cap = self.f32(cap.to_bits());
+        let f32t = self.float();
+        let mut clamped_count = 0usize;
+        for b in 0..self.blocks.len() {
+            let mut new_body = Vec::with_capacity(self.blocks[b].body.len() + 2);
+            let mut clamped_in_block: std::collections::HashMap<V, V> = std::collections::HashMap::new();
+            let old_body = std::mem::take(&mut self.blocks[b].body);
+            for inst_id in old_body {
+                let matched_slot = match &self.insts[inst_id as usize].op {
+                    Op::Call(f, args)
+                        if *f == ter_f32
+                            && args.len() == 4
+                            && is_i32(&self.consts, args[0], 46) =>
+                    {
+                        if weights.contains(&args[1]) {
+                            Some((1usize, args[1]))
+                        } else if weights.contains(&args[2]) {
+                            Some((2usize, args[2]))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((slot, w)) = matched_slot {
+                    let capped = *clamped_in_block.entry(w).or_insert_with(|| {
+                        let new_id = self.insts.len() as u32;
+                        self.insts.push(super::Inst {
+                            ty: f32t,
+                            op: Op::Call(bin_f32, vec![op_fmin, w, c_cap]),
+                        });
+                        new_body.push(new_id);
+                        V::Inst(new_id)
+                    });
+                    if let Op::Call(_, args) = &mut self.insts[inst_id as usize].op {
+                        args[slot] = capped;
+                    }
+                    clamped_count += 1;
+                }
+                new_body.push(inst_id);
+            }
+            self.blocks[b].body = new_body;
+        }
+        clamped_count
+    }
+
     /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
@@ -1870,5 +2003,98 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+}
+
+#[cfg(test)]
+mod rr_tests {
+    use super::*;
+
+    #[test]
+    fn bypass_rt_temporal_resolve_replaces_history_fmad_with_current_and_drops_dead_history() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let main_ty = m.func_ty(void, vec![]);
+        let _main = m.function("main", main_ty, None, true);
+        let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let ter_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        let sink_ty = m.func_ty(void, vec![f32t, f32t]);
+        let bin_fn = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+        let ter_fn = m.function("dx.op.tertiary.f32", ter_ty, Some(Attr::ReadNone), false);
+        let sink_fn = m.function("dx.op.storeSample", sink_ty, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let op_fmax = m.i32(35);
+        let op_fmad = m.i32(46);
+        let c_025 = m.f32(0x3E80_0000);
+        let c_098_i = m.i32(0x3F7A_E148);
+        let raw_w = m.f32(0x3F00_0000);
+        let cur_r = m.f32(0x3F80_0000);
+        let cur_g = m.f32(0x4000_0000);
+        let hist_r = m.f32(0x4040_0000);
+        let hist_g = m.f32(0x4080_0000);
+        let cond = m.bool(true);
+
+        let fmax = m.call(b, bin_fn, vec![op_fmax, c_025, raw_w]);
+        let sel1 = m.select(b, cond, raw_w, fmax);
+        let bc1 = m.cast(b, Cast::Bitcast, sel1, i32t);
+        let sel2 = m.select(b, cond, bc1, c_098_i);
+        let weight = m.cast(b, Cast::Bitcast, sel2, f32t);
+
+        let diff_r = m.bin(b, Bin::Sub, hist_r, cur_r);
+        let diff_g = m.bin(b, Bin::Sub, hist_g, cur_g);
+        let out_r = m.call(b, ter_fn, vec![op_fmad, diff_r, weight, cur_r]);
+        let out_g = m.call(b, ter_fn, vec![op_fmad, weight, diff_g, cur_g]);
+        let _ = m.call(b, sink_fn, vec![out_r, out_g]);
+        m.blocks[b].term = Some(Term::Ret);
+
+        assert_eq!(m.cap_rt_temporal_resolve(0.0), 2);
+        m.optimise(MODULE);
+        assert_eq!(m.blocks[b].body.len(), 1);
+        let only = &m.insts[m.blocks[b].body[0] as usize];
+        match &only.op {
+            Op::Call(_, args) => assert_eq!(args, &[cur_r, cur_g]),
+            other => panic!("unexpected op: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cap_rt_temporal_resolve_clamps_history_weight_with_fmin() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let main_ty = m.func_ty(void, vec![]);
+        let _main = m.function("main", main_ty, None, true);
+        let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let ter_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        let sink_ty = m.func_ty(void, vec![f32t, f32t]);
+        let bin_fn = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+        let ter_fn = m.function("dx.op.tertiary.f32", ter_ty, Some(Attr::ReadNone), false);
+        let sink_fn = m.function("dx.op.storeSample", sink_ty, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let op_fmax = m.i32(35);
+        let op_fmad = m.i32(46);
+        let c_025 = m.f32(0x3E80_0000);
+        let raw_w = m.f32(0x3F70_0000);
+        let cur_r = m.f32(0x3F80_0000);
+        let cur_g = m.f32(0x4000_0000);
+        let hist_r = m.f32(0x4040_0000);
+        let hist_g = m.f32(0x4080_0000);
+
+        let weight = m.call(b, bin_fn, vec![op_fmax, c_025, raw_w]);
+        let diff_r = m.bin(b, Bin::Sub, hist_r, cur_r);
+        let diff_g = m.bin(b, Bin::Sub, hist_g, cur_g);
+        let out_r = m.call(b, ter_fn, vec![op_fmad, diff_r, weight, cur_r]);
+        let out_g = m.call(b, ter_fn, vec![op_fmad, weight, diff_g, cur_g]);
+        let _ = m.call(b, sink_fn, vec![out_r, out_g]);
+        m.blocks[b].term = Some(Term::Ret);
+
+        let before = m.blocks[b].body.len();
+        assert_eq!(m.cap_rt_temporal_resolve(0.75), 2);
+        assert_eq!(m.blocks[b].body.len(), before + 1);
     }
 }

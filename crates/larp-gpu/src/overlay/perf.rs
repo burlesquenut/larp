@@ -530,6 +530,17 @@ mod sampler {
                     Tone::Value,
                 ));
             }
+            let denoiser = crate::dlssrr::active_denoiser_label();
+            let denoiser_tone = if crate::dlssrr::is_active() {
+                Tone::Rgb(GENERATED)
+            } else {
+                Tone::Value
+            };
+            rows.push(line(
+                larp_core::i18n::lookup("perf.denoiser").unwrap_or("Denoiser"),
+                denoiser,
+                denoiser_tone,
+            ));
             // Memory: the process's committed private memory, labelled
             // Commit, not RAM: it counts pages committed whether in the PC's
             // physical memory or not, so it reads above the resident figure

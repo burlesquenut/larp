@@ -308,9 +308,38 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" | "no" => Some(0.0),
-            "1" | "on" | "true" | "yes" => Some(1.0),
+        Target::NvapiCvv | Target::DlssRr | Target::DlssRrHitDistance => {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "no" => Some(0.0),
+                "1" | "on" | "true" | "yes" => Some(1.0),
+                _ => None,
+            }
+        }
+        Target::DlssRrPreset => {
+            let trimmed = text.trim();
+            match trimmed.parse::<u32>() {
+                Ok(n) if (1..=6).contains(&n) => Some(f64::from(n)),
+                _ => s
+                    .choices
+                    .iter()
+                    .find(|c| c.text.eq_ignore_ascii_case(trimmed))
+                    .map(|c| c.value),
+            }
+        }
+        Target::DlssRrRtDenoiser => {
+            let trimmed = text.trim();
+            if let Some(c) = s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(trimmed)) {
+                Some(c.value)
+            } else {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            }
+        }
+        Target::DlssRrShadowDenoiser => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "bypass" | "raw" | "false" | "no" => Some(1.0),
+            "1" | "on" | "stock" | "true" | "yes" => Some(0.0),
             _ => None,
         },
         Target::Language => {
@@ -347,6 +376,11 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
+        Target::DlssRr => larp_gpu::dlssrr::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::DlssRrPreset => larp_gpu::dlssrr::ask_preset(value.unwrap_or(6.0).round() as u32),
+        Target::DlssRrHitDistance => larp_gpu::dlssrr::ask_hit_distance(value.is_none_or(|v| v >= 0.5)),
+        Target::DlssRrRtDenoiser => larp_gpu::dlssrr::ask_rt_blend_cap(value.map(|v| v as f32)),
+        Target::DlssRrShadowDenoiser => larp_gpu::dlssrr::ask_shadow_bypass(value.is_some_and(|v| v >= 0.5)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
@@ -403,6 +437,11 @@ fn ours_status(target: Target) -> String {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::DlssRr
+        | Target::DlssRrPreset
+        | Target::DlssRrHitDistance
+        | Target::DlssRrRtDenoiser
+        | Target::DlssRrShadowDenoiser => larp_gpu::dlssrr::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -973,6 +1012,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::DlssRr
+            | Target::DlssRrPreset
+            | Target::DlssRrHitDistance
+            | Target::DlssRrRtDenoiser
+            | Target::DlssRrShadowDenoiser
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -1019,6 +1063,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::DlssRr
+            | Target::DlssRrPreset
+            | Target::DlssRrHitDistance
+            | Target::DlssRrRtDenoiser
+            | Target::DlssRrShadowDenoiser
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
