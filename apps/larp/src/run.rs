@@ -273,6 +273,9 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Dynamic weather progression and seasonal schedule fixes (sov87/larp-weather-fix;
+    // on by default unless LARP_WEATHER_FIX=0/off; all-or-nothing across 11 sites).
+    crate::weather::install(&hash, image.base());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
