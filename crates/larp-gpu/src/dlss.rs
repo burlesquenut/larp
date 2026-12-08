@@ -56,10 +56,35 @@ use crate::object::This;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
-/// `LARP_UPSCALER=off` leaves the title's own, unhooked.
+/// `LARP_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
+    *ON.get_or_init(|| wanted_for(std::env::var("LARP_UPSCALER").ok().as_deref()))
+}
+
+/// [`wanted`] for the variable's value: every value but `off` or `0`, the
+/// settings' off by its text or its number (`larp_hle::settings`).
+fn wanted_for(value: Option<&str>) -> bool {
+    value.is_none_or(|v| {
+        let v = v.trim();
+        !(v.eq_ignore_ascii_case("off") || v == "0")
+    })
+}
+
+#[cfg(test)]
+mod wanted_tests {
+    use super::wanted_for;
+
+    #[test]
+    fn upscaler_off_by_text_or_number_is_unhooked() {
+        assert!(wanted_for(None));
+        for off in ["off", " OFF ", "0", " 0 "] {
+            assert!(!wanted_for(Some(off)), "{off:?}");
+        }
+        for on in ["dlss", "fsr", "dittosr", "1", "2", "3", ""] {
+            assert!(wanted_for(Some(on)), "{on:?}");
+        }
+    }
 }
 
 /// The upscalers: the title's own (TAA2), DLSS, FSR.
@@ -269,12 +294,6 @@ pub(crate) fn upscaler() -> u32 {
 /// was told anything (for the settings menu).
 pub(crate) fn on() -> bool {
     upscaler() != OWN
-}
-
-/// Whether an external PC upscaler (DLSS, FSR, or DittoSR) is enabled and
-/// ready to answer instead of the title's built-in temporal upscaler.
-pub fn external_active() -> bool {
-    NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
 }
 
 /// The title's frame reset is about to set its output and render size, the
@@ -1024,7 +1043,7 @@ pub fn prepare() -> Result<String, String> {
         );
     }
     let preset = preset();
-    let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
+    let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
         allocate,
@@ -1062,6 +1081,12 @@ pub fn prepare() -> Result<String, String> {
     ))
 }
 
+/// `LARP_DLSS_JITTER=negate`, as [`larp_core::switch::word`] reads it.
+fn parse_negate_jitter(value: Option<&str>) -> bool {
+    let value = value.map(std::ffi::OsStr::new);
+    larp_core::switch::word_in("LARP_DLSS_JITTER", value, &["negate"]).is_some()
+}
+
 /// The title's mode pick went through the detour: `picked` is what the
 /// title's function gave, `answered` what the title is told.
 pub fn mode_picked(picked: u32, answered: u32) {
@@ -1087,6 +1112,9 @@ struct Feature {
     auto_exposure: bool,
     /// Created as `NVSDK_NGX_Feature_RayReconstruction (13)` instead of Super Sampling.
     ray_reconstruction: bool,
+    /// Persistent backing storage for `WorldToViewMatrix` and `ViewToClipMatrix`
+    /// pointers held in `params`.
+    camera: Mutex<[[[f32; 4]; 4]; 2]>,
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1480,8 +1508,8 @@ fn make_feature(
     let (feature_id, active_preset) = if ray_reconstruction {
         let rr_preset = crate::dlssrr::preset();
         map.set_i32(c"DLSS.Denoise.Mode", 1); // NVSDK_NGX_DLSS_Denoise_Mode_DLUnified
-        map.set_i32(c"DLSS.Roughness.Mode", 1); // NVSDK_NGX_DLSS_Roughness_Mode_Packed (in GBuffer.Normals.w)
-        map.set_i32(c"DLSS.Use.HW.Depth", 1); // NVSDK_NGX_DLSS_Depth_Type_HW
+        map.set_u32(c"DLSS.Roughness.Mode", 1); // NVSDK_NGX_DLSS_Roughness_Mode_Packed (in GBuffer.Normals.w)
+        map.set_u32(c"DLSS.Use.HW.Depth", 1); // NVSDK_NGX_DLSS_Depth_Type_HW
         for hint in [
             c"RayReconstruction.Hint.Render.Preset.DLAA",
             c"RayReconstruction.Hint.Render.Preset.Quality",
@@ -1564,6 +1592,7 @@ fn make_feature(
         output,
         auto_exposure,
         ray_reconstruction,
+        camera: Mutex::new([[[0.0; 4]; 4]; 2]),
     })
 }
 
@@ -1609,6 +1638,10 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::list::uses(list, resource, UNORDERED_ACCESS);
     crate::resource::host_resource(resource)
 }
+
+/// What the card's time in the feature's making and evaluation goes under
+/// (`crate::cardzones`).
+pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
 
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
@@ -1722,9 +1755,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let fov: f32 = read(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
         let rr_inputs = if ngx.rr_available {
-            crate::dlssfg::current_view_matrices(planes, fov, depth_inverted).and_then(|(w2v, v2c)| {
-                crate::dlssrr::unpack(list, state, title_vectors, title_depth, render)
-                    .map(|unpacked| (unpacked, w2v, v2c))
+            crate::dlssfg::current_view_frame(planes, fov, depth_inverted).and_then(|vf| {
+                crate::dlssrr::unpack(list, state, title_vectors, title_depth, render, scale, reset, &vf)
+                    .map(|unpacked| (unpacked, vf.world_to_view, vf.view_to_clip))
             })
         } else {
             None
@@ -1765,6 +1798,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         (slot.clone(), None)
                     } else {
                         made_here = true;
+                        crate::cardzones::own(list, CARD_UPSCALING);
                         let made = {
                             let _held = lock();
                             make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, false)
@@ -1778,6 +1812,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
             } else {
                 made_here = true;
+                crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, want_rr)
@@ -1806,6 +1841,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 // A failed creation may have set heaps, a root signature or
                 // a pipeline of NGX's: the title's next draw sets its own.
                 state.after_foreign(list);
+                crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             }
             return;
         };
@@ -1814,6 +1850,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             if feature.ray_reconstruction { "layer: upscaler (DLSS-RR)" } else { "layer: upscaler (DLSS)" },
         );
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+        crate::cardzones::own(list, CARD_UPSCALING);
         let (result, reset) = {
             let _held = lock();
             if feature.history.skipped(dispatch) && !reset {
@@ -1856,15 +1893,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             };
             if let (Some((unpacked, _, _)), Some((w2v, v2c))) = (&rr_inputs, &rr_mats) {
                 let hit_ptr = unpacked.hit_distance.unwrap_or(std::ptr::null_mut());
-                map.set_resource(c"DiffuseAlbedo", unpacked.diffuse);
+                let spec_mv_ptr = unpacked.spec_mvec.unwrap_or(std::ptr::null_mut());
                 map.set_resource(c"DLSS.Input.DiffuseAlbedo", unpacked.diffuse);
-                map.set_resource(c"SpecularAlbedo", unpacked.specular);
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", unpacked.specular);
                 map.set_resource(c"GBuffer.Normals", unpacked.normal_roughness);
                 map.set_resource(c"DLSSD.SpecularHitDistance", hit_ptr);
-                map.set_resource(c"RayTracingHitDistance", hit_ptr);
-                map.set_pointer(c"WorldToViewMatrix", w2v.as_ptr().cast());
-                map.set_pointer(c"ViewToClipMatrix", v2c.as_ptr().cast());
+                map.set_resource(c"GBuffer.SpecularMvec", spec_mv_ptr);
+                let mut kept = feature.camera.lock().unwrap_or_else(|e| e.into_inner());
+                *kept = [*w2v, *v2c];
+                map.set_pointer(c"WorldToViewMatrix", kept[0].as_ptr().cast());
+                map.set_pointer(c"ViewToClipMatrix", kept[1].as_ptr().cast());
             }
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
@@ -1906,6 +1944,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             once_failed("evaluating", result);
         }
+        crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
@@ -1923,10 +1962,26 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::History;
+    use super::{History, parse_negate_jitter};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    #[test]
+    fn negate_jitter_flag_trims_environment_whitespace() {
+        assert!(parse_negate_jitter(Some("negate")));
+        assert!(parse_negate_jitter(Some(" negate \r\n")));
+        assert!(!parse_negate_jitter(None));
+        assert!(!parse_negate_jitter(Some("")));
+        assert!(!parse_negate_jitter(Some("on")));
+        assert!(!parse_negate_jitter(Some("negated")));
+    }
+
+    #[test]
+    fn negate_jitter_word_ignores_case() {
+        assert!(parse_negate_jitter(Some("NEGATE")));
+        assert!(parse_negate_jitter(Some(" Negate\r")));
+    }
 
     #[test]
     fn a_missed_dispatch_resets_history_once() {
