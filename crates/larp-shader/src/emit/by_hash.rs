@@ -348,7 +348,10 @@ fn rt_spatial_filter_bypass_of(h: u64) -> bool {
     {
         return false;
     }
-    dlss_rr_rt_blend_cap().is_some()
+    // Keep SpatialFilter active in `stock` and `blend` modes so quarter-rate
+    // 0.25-spp reflections start clean during movement; only bypass when
+    // explicit 0.0 raw mode is forced via `LARP_DLSS_RR_RT_BLEND=0`.
+    dlss_rr_rt_blend_cap().is_some_and(|cap| cap <= 0.0)
 }
 
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the

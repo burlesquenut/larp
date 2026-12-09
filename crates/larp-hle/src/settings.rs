@@ -330,6 +330,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             let trimmed = text.trim();
             if let Some(c) = s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(trimmed)) {
                 Some(c.value)
+            } else if trimmed.eq_ignore_ascii_case("raw") {
+                // Legacy `raw` settings.ini value gracefully upgrades to `blend 0.50`
+                // (`LARP_DLSS_RR_RT_BLEND=0` remains available via env var).
+                Some(0.50)
             } else {
                 trimmed
                     .parse::<f64>()

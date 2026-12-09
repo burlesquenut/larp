@@ -280,7 +280,7 @@
         "setting.dlss_rr_hit_distance.label": "RR specular hit distance",
         "setting.dlss_rr_preset.about": "DLSS Ray Reconstruction model preset (F = DLSS 4.5 2nd-gen Transformer, recommended; E / D = earlier Transformer presets). Restart the game after changing.",
         "setting.dlss_rr_preset.label": "RR model preset",
-        "setting.dlss_rr_rt_denoiser.about": "How the title's opaque RT reflection temporal pass runs before DLSS-RR: stock (recommended, cleanest on puddles and wood floors), blend 0.75 (shorter history), or raw (bypassed). Restart the game after changing.",
+        "setting.dlss_rr_rt_denoiser.about": "How the title's opaque RT reflection temporal pass runs before DLSS-RR: stock (recommended, cleanest on puddles and wood floors), blend 0.75, or blend 0.50 (shorter history). Restart the game after changing.",
         "setting.dlss_rr_rt_denoiser.label": "RR RT reflection denoiser",
         "setting.dlss_rr_shadow_denoiser.about": "How the title's spatial 3x3 shadow mask filter (DenoiseShadowMaskLDSPacked) runs before DLSS-RR: stock, or bypass to feed unblurred checkerboard shadow rays to DLSS-RR. Takes effect immediately.",
         "setting.dlss_rr_shadow_denoiser.label": "RR shadow denoiser",

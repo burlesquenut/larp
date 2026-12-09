@@ -985,17 +985,18 @@ const VIEWS_PER_PASS: u32 = 15;
 const RING_SLOTS: u32 = 16;
 const TOTAL_VIEWS: u32 = VIEWS_PER_PASS * RING_SLOTS;
 
-/// Opt-in analytic flat-mirror `MotionVectorsReflection` / `GBuffer.SpecularMvec`
-/// (`LARP_DLSS_RR_SPEC_MV=1`). Off by default because flat-mirror virtual points
-/// pull temporal history off curved convex surfaces (car roofs/hoods/fenders)
-/// during third-person camera orbits; Preset F tracks curvature natively from
-/// `GBuffer.Normals` + `Depth` + `DLSSD.SpecularHitDistance` + camera matrices.
+/// GPU-anchored parallax-delta `MotionVectorsReflection` / `GBuffer.SpecularMvec`
+/// (ON by default when `SpecularHitDistance` is enabled; set `LARP_DLSS_RR_SPEC_MV=0`
+/// to disable). Backed by the 1:1 GPU-synced camera basis & per-frame displacement
+/// (`Srv s1+8` + `Cbv s1+152`) and gated by `flat_w` so flat floors/doors/windows
+/// receive parallax-exact reflection motion vectors for faster DLSS-RR convergence
+/// during movement while curved convex edges fall back smoothly to surface MVs.
 fn spec_mv_wanted() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
     let env_ok = *ENV.get_or_init(|| {
-        std::env::var("LARP_DLSS_RR_SPEC_MV")
+        !std::env::var("LARP_DLSS_RR_SPEC_MV")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     });
     env_ok && hit_distance_wanted()
 }
