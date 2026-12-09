@@ -1050,9 +1050,11 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = shader::with_rt_temporal_cap(by_hash::rt_temporal_blend_cap(c), || {
-        lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))
-    })?;
+    let l = shader::with_rt_temporal_cap(
+        by_hash::rt_temporal_blend_cap(c),
+        by_hash::rt_spatial_filter_bypass(c),
+        || lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts)),
+    )?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

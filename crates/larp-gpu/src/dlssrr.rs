@@ -927,7 +927,8 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         float3 n_filt = (n_len > 1e-4f) ? (n_avg / n_len) : n;
         float r_filt = r_sum / w_sum;
         float toksvig = saturate((1.0f - n_len) / max(n_len, 0.25f));
-        float r_toksvig = sqrt(saturate(r_filt * r_filt + toksvig * 0.65f));
+        float toksvig_excess = max(toksvig - 0.01f, 0.0f);
+        float r_toksvig = sqrt(saturate(r_filt * r_filt + toksvig_excess * 0.15f));
         float ndotv_filt = saturate(dot(n_filt, -ray_dir));
         float grazing = saturate((0.80f - ndotv_filt) / 0.50f);
         float alias_w = saturate(toksvig * 14.0f);
@@ -947,7 +948,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     if ((Flags & 64u) != 0u && (Flags & 4u) != 0u && max(f0.x, max(f0.y, f0.z)) > 1e-4f) {
         float ndotv = max(saturate(dot(n_macro, -ray_dir)), 0.18f);
         float3 env_spec = env_brdf_approx(f0, r_out, ndotv);
-        float fresnel_keep = saturate((0.60f - r_out) / 0.35f) * saturate(1.0f - toksvig_var * 8.0f);
+        float fresnel_keep = saturate((0.68f - r_out) / 0.35f) * saturate(1.0f - toksvig_var * 8.0f);
         spec = lerp(f0, env_spec, fresnel_keep);
     }
 
@@ -955,11 +956,11 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     // - Harmonic mean `1 / avg(1/d)` rejects stochastic GGX sky-miss outliers (10000m)
     //   when an adjacent ray hits nearby geometry (1-5m), preventing frame-to-frame
     //   hit_d jumps that force Preset F to discard temporal history while stationary.
-    // - Only emitted on glossy/semi-glossy surfaces (`r_out < 0.42`); rough painted
-    //   doors/walls (`r_out >= 0.42`) hold a steady 64m guide so wide-cone stochastic
-    //   bounce rays never trigger false reflection disocclusions at grazing angles.
+    // - Emitted across all mirror, glossy, and semi-glossy surfaces (`r_out < 0.78`,
+    //   including polished wood/linoleum floors and wet asphalt edges); only truly
+    //   matte surfaces (`r_out >= 0.78`) fade to a steady 64m fallback.
     float hit_d = 64.0f;
-    if ((Flags & 1u) != 0u && r_out < 0.42f) {
+    if ((Flags & 1u) != 0u && r_out < 0.78f) {
         int2 half_max = int2(max(int(Width >> 1u) - 1, 0), max(int(Height >> 1u) - 1, 0));
         int2 full_max = int2(int(Width) - 1, int(Height) - 1);
         int2 hc = clamp(int2(dtid.xy >> 1u), int2(0, 0), half_max);
@@ -999,7 +1000,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         }
         if (w_total > 0.0f && inv_d_sum > 1e-6f) {
             float h_dist = clamp(w_total / inv_d_sum, 0.12f, 64.0f);
-            float gloss_w = saturate((0.42f - r_out) / 0.12f);
+            float gloss_w = saturate((0.78f - r_out) / 0.16f);
             hit_d = lerp(64.0f, h_dist, gloss_w);
         }
     }

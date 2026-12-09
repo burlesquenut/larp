@@ -609,6 +609,89 @@ impl Module {
         clamped_count
     }
 
+    /// For `LARP_DLSS_RR` (`raw` / `blend` opaque RT denoiser modes): forces
+    /// `SpatialFilter_Std` (`63381c3250b287fa`) and `SpatialFilter`
+    /// (`ff6fdf23ce0b9048`) onto their built-in `num_spatial_samples == 0`
+    /// mirror fast-path by replacing the `i32` sample count feeding the
+    /// `0x915F_77F5` (`-1856014347`) PCG spatial neighbor blur loop with `0`.
+    ///
+    /// Pre-blurring 1-ray-per-`2x2`-quad GGX Monte Carlo noise across a wide
+    /// frame-animated PCG kernel turns uncorrelated pixel noise into multi-pixel
+    /// flickering blotches ("boiling") that DLSS-RR Preset F preserves as real
+    /// animated lighting. With `num_spatial_samples == 0`, every pixel in each
+    /// `2x2` quad reads its quad's unblurred center ray (`weight = 1.0`) while
+    /// keeping sky fallback, YCoCg->RGB decode, and hit-distance/normal writes.
+    pub(crate) fn bypass_rt_spatial_filter(&mut self) -> usize {
+        const PCG_MUL: u64 = 0x915F_77F5;
+        let has_pcg_mul = |m: &Self, mut blk: usize| -> bool {
+            if m.blocks[blk].body.is_empty()
+                && let Some(Term::Br(next)) = m.blocks[blk].term
+            {
+                blk = next;
+            }
+            m.blocks[blk].body.iter().any(|&id| {
+                matches!(
+                    m.insts[id as usize].op,
+                    Op::Bin(Bin::Mul, a, b)
+                        if m.int_k(a) == Some((32, PCG_MUL)) || m.int_k(b) == Some((32, PCG_MUL))
+                )
+            })
+        };
+        let mut targets = Vec::new();
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(V::Inst(cmp_id), t_blk, f_blk)) = self.blocks[b].term else {
+                continue;
+            };
+            if t_blk == f_blk {
+                continue;
+            }
+            let Op::Cmp(p, a, b_op) = self.insts[cmp_id as usize].op else {
+                continue;
+            };
+            let pcg_blk = match p {
+                pred::NE => t_blk,
+                pred::EQ => f_blk,
+                _ => continue,
+            };
+            let sample_inst = if self.int_k(a) == Some((32, 0)) {
+                b_op
+            } else if self.int_k(b_op) == Some((32, 0)) {
+                a
+            } else {
+                continue;
+            };
+            let V::Inst(sample_id) = sample_inst else {
+                continue;
+            };
+            if self.int_bits(self.insts[sample_id as usize].ty) == Some(32)
+                && has_pcg_mul(self, pcg_blk)
+                && !targets.contains(&sample_id)
+            {
+                targets.push(sample_id);
+            }
+        }
+        if targets.is_empty() {
+            return 0;
+        }
+        let zero = self.i32(0);
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        for &id in &targets {
+            repl[id as usize] = Some(zero);
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        targets.len()
+    }
+
     /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
@@ -2096,5 +2179,63 @@ mod rr_tests {
         let before = m.blocks[b].body.len();
         assert_eq!(m.cap_rt_temporal_resolve(0.75), 2);
         assert_eq!(m.blocks[b].body.len(), before + 1);
+    }
+
+    #[test]
+    fn bypass_rt_spatial_filter_zeros_sample_count_and_prunes_pcg_loop() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        let _main = m.function("main", main_ty, None, true);
+        let src_ty = m.func_ty(i32t, vec![i32t]);
+        let sink_ty = m.func_ty(void, vec![i32t]);
+        let src_fn = m.function("dx.op.threadId.i32", src_ty, Some(Attr::ReadNone), false);
+        let sink_fn = m.function("dx.op.storeSample", sink_ty, Some(Attr::NoUnwind), false);
+
+        let b_entry = m.new_block();
+        let b_zero_fast = m.new_block();
+        let b_nonzero = m.new_block();
+        let b_after_pre = m.new_block();
+        let b_skip_pcg = m.new_block();
+        let b_pcg = m.new_block();
+        let b_exit = m.new_block();
+
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let center_ray = m.i32(42);
+        let pcg_const = m.i32(-1856014347_i32 as u32);
+        let tid = m.call(b_entry, src_fn, vec![zero]);
+        let samples = m.bin(b_entry, Bin::Add, tid, one);
+        let is_zero = m.cmp(b_entry, pred::EQ, zero, samples);
+        m.blocks[b_entry].term = Some(Term::CondBr(is_zero, b_zero_fast, b_nonzero));
+
+        m.blocks[b_zero_fast].term = Some(Term::Br(b_after_pre));
+        m.blocks[b_nonzero].term = Some(Term::Br(b_after_pre));
+
+        let base_val = m.phi(b_after_pre, i32t);
+        m.set_phi(base_val, vec![(center_ray, b_zero_fast), (zero, b_nonzero)]);
+        let has_samples = m.cmp(b_after_pre, pred::NE, zero, samples);
+        m.blocks[b_after_pre].term = Some(Term::CondBr(has_samples, b_pcg, b_skip_pcg));
+
+        m.blocks[b_skip_pcg].term = Some(Term::Br(b_exit));
+
+        let hash = m.bin(b_pcg, Bin::Mul, tid, pcg_const);
+        let blurred = m.bin(b_pcg, Bin::Add, base_val, hash);
+        m.blocks[b_pcg].term = Some(Term::Br(b_exit));
+
+        let final_val = m.phi(b_exit, i32t);
+        m.set_phi(final_val, vec![(base_val, b_skip_pcg), (blurred, b_pcg)]);
+        let _ = m.call(b_exit, sink_fn, vec![final_val]);
+        m.blocks[b_exit].term = Some(Term::Ret);
+
+        assert_eq!(m.bypass_rt_spatial_filter(), 1);
+        m.optimise(MODULE);
+        assert!(m.blocks[b_pcg].body.is_empty(), "PCG block must be pruned");
+        assert_eq!(m.blocks[b_exit].body.len(), 1);
+        match &m.insts[m.blocks[b_exit].body[0] as usize].op {
+            Op::Call(_, args) => assert_eq!(args, &[center_ray]),
+            other => panic!("unexpected op: {other:?}"),
+        }
     }
 }
