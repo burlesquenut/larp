@@ -6967,12 +6967,21 @@ impl State {
             if let (Some(vectors), Some(depth), Some(hit_src)) =
                 (srv_at(0, 528), srv_at(0, 448), srv_at(1, 16))
             {
+                let rt_nr_src = srv_at(1, 88).unwrap_or(0);
                 let ray_buf = view_at(1, 8).and_then(|v| crate::descriptor::host::buffer_range(&v));
                 let cam_cbv = match view_at(1, 152) {
                     Some(crate::descriptor::View::Constant(addr, len)) => Some((addr, u64::from(len))),
                     _ => None,
                 };
-                crate::dlssrr::snapshot_hit_distance(list, vectors, depth, hit_src, ray_buf, cam_cbv);
+                crate::dlssrr::snapshot_hit_distance(
+                    list,
+                    vectors,
+                    depth,
+                    hit_src,
+                    rt_nr_src,
+                    ray_buf,
+                    cam_cbv,
+                );
             }
         }
         #[cfg(feature = "diagnostics")]

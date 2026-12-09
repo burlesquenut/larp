@@ -1151,19 +1151,28 @@ impl ViewFrame {
     ///
     /// Eliminates the 1-frame simulation-vs-render rotation skew noted in
     /// [`ForStreamline::constants`] so DLSS-RR Preset F never invalidates specular
-    /// reflection history during camera turns.
-    pub(crate) fn with_gpu_camera(&self, gpu: &GpuCameraOverride) -> Self {
+    /// reflection history during camera turns. Returns `None` if the GPU basis
+    /// disagrees strongly with the CPU basis (safety guard against unexpected
+    /// buffer layout changes), or `Some((frame, used_gpu_pos, align_min_dot))`.
+    pub(crate) fn try_with_gpu_camera(&self, gpu: &GpuCameraOverride) -> Option<(Self, bool, f64)> {
         let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let dist2 = |a: [f64; 3], b: [f64; 3]| {
             let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
             dx * dx + dy * dy + dz * dz
         };
-        let at = if let Some(p) = gpu.pos.filter(|p| dist2(*p, self.cam_pos) <= 2500.0) {
-            p
+        let cpu_r = [f64::from(self.cam_right[0]), f64::from(self.cam_right[1]), f64::from(self.cam_right[2])];
+        let cpu_u = [f64::from(self.cam_up[0]), f64::from(self.cam_up[1]), f64::from(self.cam_up[2])];
+        let cpu_b = [f64::from(self.cam_back[0]), f64::from(self.cam_back[1]), f64::from(self.cam_back[2])];
+        let align_min = dot(gpu.right, cpu_r).min(dot(gpu.up, cpu_u)).min(dot(gpu.back, cpu_b));
+        if align_min < 0.75 {
+            return None;
+        }
+        let (at, used_gpu_pos) = if let Some(p) = gpu.pos.filter(|p| dist2(*p, self.cam_pos) <= 2500.0) {
+            (p, true)
         } else if let Some(p) = gpu.p160.filter(|p| dist2(*p, self.cam_pos) <= 2500.0) {
-            p
+            (p, true)
         } else {
-            self.cam_pos
+            (self.cam_pos, false)
         };
         let (right, up, back) = (gpu.right, gpu.up, gpu.back);
         let sx = 1.0 / gpu.inv_sx;
@@ -1195,21 +1204,25 @@ impl ViewFrame {
             };
             [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]]
         };
-        Self {
-            world_to_view: single(&from_world),
-            view_to_clip: single(&to_clip),
-            cam_right: [right[0] as f32, right[1] as f32, right[2] as f32],
-            cam_up: [up[0] as f32, up[1] as f32, up[2] as f32],
-            cam_back: [back[0] as f32, back[1] as f32, back[2] as f32],
-            inv_sx: gpu.inv_sx as f32,
-            inv_sy: gpu.inv_sy as f32,
-            near: self.near,
-            far: self.far,
-            depth_inverted: self.depth_inverted,
-            cam_pos: at,
-            from_world_f64: from_world,
-            to_clip_f64: to_clip,
-        }
+        Some((
+            Self {
+                world_to_view: single(&from_world),
+                view_to_clip: single(&to_clip),
+                cam_right: [right[0] as f32, right[1] as f32, right[2] as f32],
+                cam_up: [up[0] as f32, up[1] as f32, up[2] as f32],
+                cam_back: [back[0] as f32, back[1] as f32, back[2] as f32],
+                inv_sx: gpu.inv_sx as f32,
+                inv_sy: gpu.inv_sy as f32,
+                near: self.near,
+                far: self.far,
+                depth_inverted: self.depth_inverted,
+                cam_pos: at,
+                from_world_f64: from_world,
+                to_clip_f64: to_clip,
+            },
+            used_gpu_pos,
+            align_min,
+        ))
     }
 }
 

@@ -384,11 +384,22 @@ struct HitSnapPool {
 unsafe impl Send for HitSnapPool {}
 unsafe impl Sync for HitSnapPool {}
 
+struct RtNrSnapPool {
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    textures: [ID3D12Resource; 4],
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for RtNrSnapPool {}
+unsafe impl Sync for RtNrSnapPool {}
+
 #[derive(Clone)]
 struct HitEntry {
     vectors: usize,
     depth: usize,
     snap: Option<ID3D12Resource>,
+    rt_nr: Option<(ID3D12Resource, DXGI_FORMAT, [u32; 2])>,
     gpu_cam: Option<crate::dlssfg::GpuCameraOverride>,
 }
 
@@ -397,23 +408,24 @@ unsafe impl Send for HitEntry {}
 unsafe impl Sync for HitEntry {}
 
 static HIT_POOL: Mutex<Option<HitSnapPool>> = Mutex::new(None);
+static RT_NR_POOL: Mutex<Option<RtNrSnapPool>> = Mutex::new(None);
 static HIT_RING: Mutex<Vec<HitEntry>> = Mutex::new(Vec::new());
 static HIT_NEXT: AtomicU32 = AtomicU32::new(0);
+static RT_NR_NEXT: AtomicU32 = AtomicU32::new(0);
 
-fn parse_gpu_camera(
-    ray_buf: Option<(u64, u64)>,
-    cam_cbv: Option<(u64, u64)>,
+fn rt_nr_wanted() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        !std::env::var("LARP_DLSS_RR_RT_NR")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn decode_gpu_camera_buffers(
+    rbuf: &[u8; 52],
+    cbuf: Option<&[u8; 176]>,
 ) -> Option<crate::dlssfg::GpuCameraOverride> {
-    static USE_CPU_CAM: OnceLock<bool> = OnceLock::new();
-    if *USE_CPU_CAM.get_or_init(|| std::env::var("LARP_DLSS_RR_CPU_CAM").as_deref() == Ok("1")) {
-        return None;
-    }
-    let (r_addr, r_len) = ray_buf?;
-    if r_len < 52 || !crate::texture::committed(r_addr as *const u8, 52) {
-        return None;
-    }
-    let mut rbuf = [0u8; 52];
-    crate::host::read_into(r_addr as *const u8, &mut rbuf);
     let f_at = |b: &[u8], off: usize| -> f64 {
         f64::from(f32::from_le_bytes(b[off..off + 4].try_into().unwrap_or_default()))
     };
@@ -426,12 +438,15 @@ fn parse_gpu_camera(
         ]
     };
     let norm = |a: [f64; 3]| dot(a, a).sqrt();
-    // Exact byte layout proven from `SpatialFilter_Std` (`63381c3250b287fa.ll` L304-484)
-    // and `CS_TemporalResolve2_Opaque_FrameStatistics` (`71883e40620a567a.ll` L836-1047):
+    // Exact byte layout proven from `SpatialFilter_Std` (`63381c3250b287fa.ll`
+    // L387-484, 797-832, 1302-1313) and `CS_TemporalResolve2_Opaque_FrameStatistics`:
+    //   ray.x (%401) = ndc_x * b16 + ndc_y * b20 + b24
+    //   ray.y (%400) = ndc_x * b28 + ndc_y * b32 + b36
+    //   ray.z (%399) = ndc_x * b40 + ndc_y * b44 + b48
     //   ray(ndc_x, ndc_y) = ndc_x * Vx + ndc_y * Vy + Vz
-    let vx = [f_at(&rbuf, 40), f_at(&rbuf, 28), f_at(&rbuf, 16)];
-    let vy = [f_at(&rbuf, 44), f_at(&rbuf, 32), f_at(&rbuf, 20)];
-    let vz = [f_at(&rbuf, 48), f_at(&rbuf, 36), f_at(&rbuf, 24)];
+    let vx = [f_at(rbuf, 16), f_at(rbuf, 28), f_at(rbuf, 40)];
+    let vy = [f_at(rbuf, 20), f_at(rbuf, 32), f_at(rbuf, 44)];
+    let vz = [f_at(rbuf, 24), f_at(rbuf, 36), f_at(rbuf, 48)];
     if !vx.iter().chain(&vy).chain(&vz).all(|v| v.is_finite()) {
         return None;
     }
@@ -484,44 +499,55 @@ fn parse_gpu_camera(
 
     let mut pos = None;
     let mut p160 = None;
-    if let Some((c_addr, c_len)) = cam_cbv
-        && c_len >= 176
-        && crate::texture::committed(c_addr as *const u8, 176)
-    {
-        let mut cbuf = [0u8; 176];
-        crate::host::read_into(c_addr as *const u8, &mut cbuf);
+    if let Some(cbuf) = cbuf {
         let mut m = [[0.0f64; 4]; 4];
         for r in 0..4 {
             for c in 0..4 {
-                m[r][c] = f_at(&cbuf, (r * 4 + c) * 4);
+                m[r][c] = f_at(cbuf, (r * 4 + c) * 4);
             }
         }
-        if m.iter().flatten().all(|v| v.is_finite())
-            && m[0][3].abs() < 1e-3
-            && m[1][3].abs() < 1e-3
-            && m[2][3].abs() < 1e-3
-            && (m[3][3] - 1.0).abs() < 1e-3
-        {
+        if m.iter().flatten().all(|v| v.is_finite()) && (m[3][3] - 1.0).abs() < 1e-3 {
             let r0 = [m[0][0], m[0][1], m[0][2]];
             let r1 = [m[1][0], m[1][1], m[1][2]];
+            let r2 = [m[2][0], m[2][1], m[2][2]];
             let c0 = [m[0][0], m[1][0], m[2][0]];
             let c1 = [m[0][1], m[1][1], m[2][1]];
             let c2 = [m[0][2], m[1][2], m[2][2]];
-            if dot(r0, right).abs() > 0.995 && dot(r1, up).abs() > 0.995 {
-                pos = Some([m[3][0], m[3][1], m[3][2]]);
-            } else if dot(c0, right).abs() > 0.995
-                && dot(c1, up).abs() > 0.995
-                && (norm(c2) - 1.0).abs() < 0.02
-            {
-                let (tx, ty, tz) = (m[3][0], m[3][1], m[3][2]);
-                pos = Some([
-                    -(tx * c0[0] + ty * c1[0] + tz * c2[0]),
-                    -(tx * c0[1] + ty * c1[1] + tz * c2[1]),
-                    -(tx * c0[2] + ty * c1[2] + tz * c2[2]),
-                ]);
+            let row_major_affine =
+                m[0][3].abs() < 1e-3 && m[1][3].abs() < 1e-3 && m[2][3].abs() < 1e-3;
+            let col_major_affine =
+                m[3][0].abs() < 1e-3 && m[3][1].abs() < 1e-3 && m[3][2].abs() < 1e-3;
+            if row_major_affine {
+                if dot(r0, right) > 0.995 && dot(r1, up) > 0.995 {
+                    pos = Some([m[3][0], m[3][1], m[3][2]]);
+                } else if dot(c0, right) > 0.995
+                    && dot(c1, up) > 0.995
+                    && (norm(c2) - 1.0).abs() < 0.02
+                {
+                    let (tx, ty, tz) = (m[3][0], m[3][1], m[3][2]);
+                    pos = Some([
+                        -(tx * c0[0] + ty * c1[0] + tz * c2[0]),
+                        -(tx * c0[1] + ty * c1[1] + tz * c2[1]),
+                        -(tx * c0[2] + ty * c1[2] + tz * c2[2]),
+                    ]);
+                }
+            } else if col_major_affine {
+                if dot(c0, right) > 0.995 && dot(c1, up) > 0.995 {
+                    pos = Some([m[0][3], m[1][3], m[2][3]]);
+                } else if dot(r0, right) > 0.995
+                    && dot(r1, up) > 0.995
+                    && (norm(r2) - 1.0).abs() < 0.02
+                {
+                    let (tx, ty, tz) = (m[0][3], m[1][3], m[2][3]);
+                    pos = Some([
+                        -(tx * r0[0] + ty * r1[0] + tz * r2[0]),
+                        -(tx * r0[1] + ty * r1[1] + tz * r2[1]),
+                        -(tx * r0[2] + ty * r1[2] + tz * r2[2]),
+                    ]);
+                }
             }
         }
-        let cand = [f_at(&cbuf, 160), f_at(&cbuf, 164), f_at(&cbuf, 168)];
+        let cand = [f_at(cbuf, 160), f_at(cbuf, 164), f_at(cbuf, 168)];
         if cand.iter().all(|v| v.is_finite()) {
             p160 = Some(cand);
         }
@@ -536,6 +562,32 @@ fn parse_gpu_camera(
         pos,
         p160,
     })
+}
+
+fn parse_gpu_camera(
+    ray_buf: Option<(u64, u64)>,
+    cam_cbv: Option<(u64, u64)>,
+) -> Option<crate::dlssfg::GpuCameraOverride> {
+    static USE_CPU_CAM: OnceLock<bool> = OnceLock::new();
+    if *USE_CPU_CAM.get_or_init(|| std::env::var("LARP_DLSS_RR_CPU_CAM").as_deref() == Ok("1")) {
+        return None;
+    }
+    let (r_addr, r_len) = ray_buf?;
+    if r_len < 52 || !crate::texture::committed(r_addr as *const u8, 52) {
+        return None;
+    }
+    let mut rbuf = [0u8; 52];
+    crate::host::read_into(r_addr as *const u8, &mut rbuf);
+    let mut cbuf = [0u8; 176];
+    let has_cbuf = cam_cbv.is_some_and(|(c_addr, c_len)| {
+        if c_len >= 176 && crate::texture::committed(c_addr as *const u8, 176) {
+            crate::host::read_into(c_addr as *const u8, &mut cbuf);
+            true
+        } else {
+            false
+        }
+    });
+    decode_gpu_camera_buffers(&rbuf, has_cbuf.then_some(&cbuf))
 }
 
 fn make_texture(
@@ -595,15 +647,56 @@ fn hit_snap_texture(device: &ID3D12Device, half_size: [u32; 2]) -> Option<ID3D12
     Some(slot.as_ref()?.textures[idx].clone())
 }
 
+fn rt_nr_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match fmt {
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_TYPELESS => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_TYPELESS => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
+        _ => None,
+    }
+}
+
+fn rt_nr_snap_texture(
+    device: &ID3D12Device,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) -> Option<ID3D12Resource> {
+    let mut slot = RT_NR_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_none_or(|p| p.size != size || p.format != format) {
+        let made = (|| -> windows::core::Result<[ID3D12Resource; 4]> {
+            Ok([
+                make_texture(device, size, format, false)?,
+                make_texture(device, size, format, false)?,
+                make_texture(device, size, format, false)?,
+                make_texture(device, size, format, false)?,
+            ])
+        })();
+        match made {
+            Ok(textures) => {
+                *slot = Some(RtNrSnapPool { size, format, textures });
+            }
+            Err(e) => {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Relaxed) {
+                    tracing::warn!("DLSS-RR: RT normal/roughness snapshot allocation failed ({e})");
+                }
+                return None;
+            }
+        }
+    }
+    let idx = (RT_NR_NEXT.fetch_add(1, Relaxed) % 4) as usize;
+    Some(slot.as_ref()?.textures[idx].clone())
+}
+
 /// Snapshots the top-left `(W/2) x (H/2)` specular ray hit-distance subrect of
-/// `hit_src` (`Srv s1+16` of `71883e40620a567a`) before the title aliases it,
-/// and captures the command-list-exact GPU camera basis/position from `Srv s1+8`
-/// and `Cbv s1+152`.
+/// `hit_src` (`Srv s1+16` of `71883e40620a567a`), the post-clearcoat/puddle/decal
+/// RT normal+roughness buffer `rt_nr_src` (`Srv s1+88` of `71883e40620a567a`),
+/// and the command-list-exact GPU camera basis/position from `Srv s1+8` and `Cbv s1+152`.
 pub(crate) fn snapshot_hit_distance(
     list: &HostList,
     vectors: usize,
     depth: usize,
     hit_src: usize,
+    rt_nr_src: usize,
     ray_buf: Option<(u64, u64)>,
     cam_cbv: Option<(u64, u64)>,
 ) {
@@ -611,6 +704,46 @@ pub(crate) fn snapshot_hit_distance(
         return;
     }
     let gpu_cam = parse_gpu_camera(ray_buf, cam_cbv);
+    let rt_nr = (|| -> Option<(ID3D12Resource, DXGI_FORMAT, [u32; 2])> {
+        if !rt_nr_wanted() || rt_nr_src == 0 {
+            return None;
+        }
+        let texture = crate::resource::host_resource(rt_nr_src as This)?;
+        let host_texture = crate::resource::host_copy(rt_nr_src as This)?;
+        let layout = list.layout_now(&host_texture)?;
+        // SAFETY: live D3D12 texture resource.
+        let desc = unsafe { texture.GetDesc() };
+        let srv_fmt = rt_nr_srv_format(desc.Format)?;
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.DepthOrArraySize != 1
+            || desc.MipLevels != 1
+            || desc.SampleDesc.Count != 1
+            || desc.Width < 2
+            || desc.Height < 2
+        {
+            return None;
+        }
+        let size = [desc.Width as u32, desc.Height];
+        let host = crate::host::host()?;
+        let snap = rt_nr_snap_texture(&host.device, size, desc.Format)?;
+        let [to, back] = crate::barriers::around(
+            texture,
+            crate::barriers::WHOLE,
+            layout,
+            crate::barriers::ACCESS_COPY_SOURCE,
+        );
+        // SAFETY: `snap` and `texture` are live and kept alive on `list` below.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(&snap, REST_STATE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+            list.list.CopyResource(&snap, texture);
+            crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+            list.list.ResourceBarrier(&[transition(&snap, D3D12_RESOURCE_STATE_COPY_DEST, REST_STATE)]);
+        }
+        list.keep(&snap);
+        list.hold(Box::new(host_texture));
+        Some((snap, srv_fmt, size))
+    })();
     let snap = (|| -> Option<ID3D12Resource> {
         if !hit_distance_wanted() || hit_src == 0 {
             return None;
@@ -675,39 +808,46 @@ pub(crate) fn snapshot_hit_distance(
             tracing::info!(
                 half_size = format_args!("{}x{}", half_size[0], half_size[1]),
                 gpu_camera = gpu_cam.is_some(),
-                "DLSS-RR: captured first RT reflection SpecularHitDistance + GPU camera snapshot"
+                rt_nr = rt_nr.is_some(),
+                "DLSS-RR: captured first RT reflection SpecularHitDistance + RT G-buffer + GPU camera snapshot"
             );
         }
         Some(snap)
     })();
 
-    if snap.is_none() && gpu_cam.is_none() {
+    if snap.is_none() && rt_nr.is_none() && gpu_cam.is_none() {
         return;
     }
     let mut ring = HIT_RING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = ring.iter_mut().find(|e| e.vectors == vectors && e.depth == depth) {
         existing.snap = snap;
+        existing.rt_nr = rt_nr;
         existing.gpu_cam = gpu_cam;
     } else {
         if ring.len() >= 8 {
             ring.remove(0);
         }
-        ring.push(HitEntry { vectors, depth, snap, gpu_cam });
+        ring.push(HitEntry { vectors, depth, snap, rt_nr, gpu_cam });
     }
 }
 
 fn take_hit_entry(
     vectors: This,
     depth: This,
-) -> (Option<ID3D12Resource>, Option<crate::dlssfg::GpuCameraOverride>) {
+) -> (
+    Option<ID3D12Resource>,
+    Option<(ID3D12Resource, DXGI_FORMAT, [u32; 2])>,
+    Option<crate::dlssfg::GpuCameraOverride>,
+) {
     let (v, d) = (vectors as usize, depth as usize);
     let mut ring = HIT_RING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(pos) = ring.iter().rposition(|e| e.vectors == v && e.depth == d) else {
-        return (None, None);
+        return (None, None, None);
     };
     let entry = ring.remove(pos);
     let snap = if hit_distance_wanted() { entry.snap } else { None };
-    (snap, entry.gpu_cam)
+    let rt_nr = if rt_nr_wanted() { entry.rt_nr } else { None };
+    (snap, rt_nr, entry.gpu_cam)
 }
 
 struct PreTransPool {
@@ -863,8 +1003,8 @@ const REST_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
 
-/// 14 views per dispatch (t0..t7 SRVs + u0..u5 UAVs) x 16 ring slots = 224 descriptors.
-const VIEWS_PER_PASS: u32 = 14;
+/// 15 views per dispatch (t0..t8 SRVs + u0..u5 UAVs) x 16 ring slots = 240 descriptors.
+const VIEWS_PER_PASS: u32 = 15;
 const RING_SLOTS: u32 = 16;
 const TOTAL_VIEWS: u32 = VIEWS_PER_PASS * RING_SLOTS;
 
@@ -932,7 +1072,8 @@ cbuffer Params : register(b0) {
     uint Width;
     uint Height;
     // bit 0: HasHit, bit 1: HasSpecMv, bit 2: HasCamera, bit 3: DepthInverted,
-    // bit 4: HasDepth, bit 5: GuideFilter, bit 6: UseEnvBrdf, bit 7: HasPreTrans
+    // bit 4: HasDepth, bit 5: GuideFilter, bit 6: UseEnvBrdf, bit 7: HasPreTrans,
+    // bit 8: HasRtNormRough (post-clearcoat/puddle/decal RT G-buffer from Srv s1+88)
     uint Flags;
     float _pad0;
     float2 MvScale;
@@ -961,6 +1102,7 @@ Texture2D<float>  gDepth         : register(t4);
 Texture2D<float2> gMotionVectors : register(t5);
 Texture2D<float4> gColor         : register(t6);
 Texture2D<float4> gPreTrans      : register(t7);
+Texture2D<float4> gRtNormRough   : register(t8);
 
 RWTexture2D<float4> gDiffuseAlbedo       : register(u0);
 RWTexture2D<float4> gSpecularAlbedo      : register(u1);
@@ -973,11 +1115,11 @@ float srgb_to_linear(float c) {
     return (c <= 0.04045f) ? (c / 12.92f) : pow(max((c + 0.055f) / 1.055f, 0.0f), 2.4f);
 }
 
-// 24-bit 12:12 Signed Octahedral World-Space Normal (RT1.yzw).
-float3 decode_oct24(float4 rt1) {
-    uint b0 = (uint)(rt1.y * 255.0f + 0.5f);
-    uint b1 = (uint)(rt1.z * 255.0f + 0.5f);
-    uint b2 = (uint)(rt1.w * 255.0f + 0.5f);
+// 24-bit 12:12 Signed Octahedral World-Space Normal (RT1.yzw or gRtNormRough.xyz).
+float3 decode_oct24_xyz(float3 v) {
+    uint b0 = (uint)(v.x * 255.0f + 0.5f);
+    uint b1 = (uint)(v.y * 255.0f + 0.5f);
+    uint b2 = (uint)(v.z * 255.0f + 0.5f);
     uint packed24 = b0 | (b1 << 8u) | (b2 << 16u);
     float qx = (float)(packed24 & 0xfffu) * (2.0f / 4095.0f) - 1.0f;
     float qy = (float)((packed24 >> 12u) & 0xfffu) * (2.0f / 4095.0f) - 1.0f;
@@ -988,6 +1130,20 @@ float3 decode_oct24(float4 rt1) {
     float3 n = float3(qx, qy, qz);
     float len2 = dot(n, n);
     return (len2 > 1e-8f) ? (n * rsqrt(len2)) : float3(0.0f, 0.0f, 1.0f);
+}
+
+void load_normal_roughness(int2 coord, bool use_rt_nr, out float3 n_res, out float r_res) {
+    if (use_rt_nr) {
+        float4 nr = gRtNormRough.Load(int3(coord, 0));
+        if ((nr.x + nr.y + nr.z + nr.w) > 0.0f) {
+            n_res = decode_oct24_xyz(nr.xyz);
+            r_res = saturate(nr.w);
+            return;
+        }
+    }
+    float4 rt1 = gRT1.Load(int3(coord, 0));
+    n_res = decode_oct24_xyz(rt1.yzw);
+    r_res = saturate(1.0f - rt1.x);
 }
 
 // Lazarov / Karis / NVIDIA DLSS-RR pre-integrated EnvBRDF specular albedo,
@@ -1010,7 +1166,6 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     }
     int3 p = int3(dtid.xy, 0);
     float4 rt0 = gRT0.Load(p);
-    float4 rt1 = gRT1.Load(p);
     float4 rt2 = gRT2.Load(p);
 
     // Diffuse albedo (sRGB -> linear). Title already bakes (1 - metallic) into RT0.
@@ -1024,10 +1179,6 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     float3 u = 1.0f - rt2.xyz * rt2.xyz;
     float3 f0 = saturate(1.0f - u * u);
 
-    // Roughness = 1 - smoothness (RT1.x), and decoded oct24 world normal (RT1.yzw).
-    float roughness = saturate(1.0f - rt1.x);
-    float3 n = decode_oct24(rt1);
-
     float ndc_x = ((float(dtid.x) + 0.5f) / float(Width)) * 2.0f - 1.0f;
     float ndc_y = 1.0f - ((float(dtid.y) + 0.5f) / float(Height)) * 2.0f;
     float3 ray_unnorm = (ndc_x * InvSx) * CamRight + (ndc_y * InvSy) * CamUp - CamBack;
@@ -1036,6 +1187,15 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     float d_hw = ((Flags & 16u) != 0u) ? gDepth.Load(p) : 0.0f;
     float rz = ((Flags & 8u) != 0u) ? d_hw : (1.0f - d_hw);
     bool valid_depth = ((Flags & 16u) != 0u) && ((Flags & 4u) != 0u) && (rz > 1e-6f) && isfinite(rz);
+    bool use_rt_nr = ((Flags & 256u) != 0u) && valid_depth;
+
+    // Prefer post-clearcoat / post-wetness / post-decal RT normal & roughness
+    // (`Srv s1+88` of `71883e40620a567a`) on opaque pixels so car clearcoat,
+    // wet puddles, and floor polish decals match the exact traced RT surface.
+    float3 n;
+    float roughness;
+    load_normal_roughness(int2(dtid.xy), use_rt_nr, n, roughness);
+
     float z_lin = valid_depth ? ((NearP * FarP) / (NearP + rz * (FarP - NearP))) : 0.0f;
     float3 pos_c = z_lin * ray_unnorm;
     float inv_w2 = 2.0f / float(Width);
@@ -1075,8 +1235,9 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                     float3 pos_q = zq * ((q_ndc_x * InvSx) * CamRight + (q_ndc_y * InvSy) * CamUp - CamBack);
                     float dp = abs(dot(n, pos_q - pos_c));
                     if (dp < plane_eps) {
-                        float4 rt1q = gRT1.Load(int3(q, 0));
-                        float3 nq = decode_oct24(rt1q);
+                        float3 nq;
+                        float rq;
+                        load_normal_roughness(q, (Flags & 256u) != 0u, nq, rq);
                         float ndot = dot(n, nq);
                         if (ndot > 0.72f) {
                             float wz = 1.0f - (dp / plane_eps);
@@ -1084,7 +1245,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                             float ws = (dx == 0 || dy == 0) ? 1.0f : 0.707f;
                             float w = wz * wn * ws;
                             n_sum += nq * w;
-                            r_sum += saturate(1.0f - rt1q.x) * w;
+                            r_sum += rq * w;
                             w_sum += w;
                         }
                     }
@@ -1157,7 +1318,9 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                                 float3 pos_q = zq * ((fq_ndc_x * InvSx) * CamRight + (fq_ndc_y * InvSy) * CamUp - CamBack);
                                 float dp = abs(dot(n_macro, pos_q - pos_c));
                                 float wz = saturate(1.0f - dp / plane_eps);
-                                float3 nq = decode_oct24(gRT1.Load(int3(fq, 0)));
+                                float3 nq;
+                                float rq;
+                                load_normal_roughness(fq, (Flags & 256u) != 0u, nq, rq);
                                 float wn = saturate((dot(n_macro, nq) - 0.5f) / 0.5f);
                                 w *= (0.05f + 0.95f * wz * wn);
                             } else {
@@ -1292,7 +1455,7 @@ impl Pass {
         let ranges = [
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: 8,
+                NumDescriptors: 9,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
                 OffsetInDescriptorsFromTableStart: 0,
@@ -1302,7 +1465,7 @@ impl Pass {
                 NumDescriptors: 6,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
-                OffsetInDescriptorsFromTableStart: 8,
+                OffsetInDescriptorsFromTableStart: 9,
             },
         ];
         let params = [
@@ -1441,18 +1604,29 @@ pub(crate) fn unpack(
     let host = crate::host::host()?;
     let pass = pass(&host.device)?;
     let targets = pass.targets(&host.device, render)?;
-    let (hit_snap, gpu_cam) = take_hit_entry(vectors, depth);
+    let (hit_snap, rt_nr_snap, gpu_cam) = take_hit_entry(vectors, depth);
     if let Some(gc) = &gpu_cam {
-        *view = view.with_gpu_camera(gc);
-        static GPU_CAM_BOUND: AtomicBool = AtomicBool::new(false);
-        if !GPU_CAM_BOUND.swap(true, Relaxed) {
-            tracing::info!(
-                has_gpu_pos = gc.pos.is_some(),
-                "DLSS-RR: synchronized WorldToView/ViewToClip with command-list GPU camera buffer"
-            );
+        if let Some((synced, used_gpu_pos, align_min)) = view.try_with_gpu_camera(gc) {
+            *view = synced;
+            static GPU_CAM_BOUND: AtomicBool = AtomicBool::new(false);
+            if !GPU_CAM_BOUND.swap(true, Relaxed) {
+                tracing::info!(
+                    has_gpu_pos = used_gpu_pos,
+                    align_min = format_args!("{align_min:.5}"),
+                    "DLSS-RR: synchronized WorldToView/ViewToClip with command-list GPU camera buffer"
+                );
+            }
+        } else {
+            static GPU_CAM_MISMATCH: AtomicBool = AtomicBool::new(false);
+            if !GPU_CAM_MISMATCH.swap(true, Relaxed) {
+                tracing::warn!(
+                    "DLSS-RR: GPU camera basis disagreed with CPU camera; keeping CPU camera matrices"
+                );
+            }
         }
     }
     let has_hit = hit_snap.is_some();
+    let has_rt_nr = rt_nr_snap.as_ref().is_some_and(|(_, _, sz)| *sz == render);
     let pre_trans = take_before_transparency(color, depth);
     let has_pre_trans = pre_trans.is_some()
         && unsafe { color_res.GetDesc().Format == DXGI_FORMAT_R16G16B16A16_FLOAT };
@@ -1513,7 +1687,8 @@ pub(crate) fn unpack(
         | (u32::from(depth_fmt.is_some()) << 4)
         | (u32::from(guide_filter_wanted()) << 5)
         | (u32::from(env_brdf_wanted()) << 6)
-        | (u32::from(has_pre_trans) << 7);
+        | (u32::from(has_pre_trans) << 7)
+        | (u32::from(has_rt_nr) << 8);
     let constants: [u32; 40] = [
         render[0],
         render[1],
@@ -1568,17 +1743,25 @@ pub(crate) fn unpack(
             host.device.CreateShaderResourceView(rt2, Some(&srv_unorm), cpu(6));
             host.device.CreateShaderResourceView(rt2, Some(&srv_unorm), cpu(7));
         }
-        host.device.CreateUnorderedAccessView(&targets.diffuse, None::<&ID3D12Resource>, Some(&uav_rgba16f), cpu(8));
-        host.device.CreateUnorderedAccessView(&targets.specular, None::<&ID3D12Resource>, Some(&uav_rgba16f), cpu(9));
+        if has_rt_nr
+            && let Some((ref nr_tex, nr_fmt, _)) = rt_nr_snap
+        {
+            let srv_nr = srv_desc(nr_fmt);
+            host.device.CreateShaderResourceView(nr_tex, Some(&srv_nr), cpu(8));
+        } else {
+            host.device.CreateShaderResourceView(rt1, Some(&srv_unorm), cpu(8));
+        }
+        host.device.CreateUnorderedAccessView(&targets.diffuse, None::<&ID3D12Resource>, Some(&uav_rgba16f), cpu(9));
+        host.device.CreateUnorderedAccessView(&targets.specular, None::<&ID3D12Resource>, Some(&uav_rgba16f), cpu(10));
         host.device.CreateUnorderedAccessView(
             &targets.normal_roughness,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(10),
+            cpu(11),
         );
-        host.device.CreateUnorderedAccessView(&targets.hit_distance, None::<&ID3D12Resource>, Some(&uav_r16f), cpu(11));
-        host.device.CreateUnorderedAccessView(&targets.spec_mvec, None::<&ID3D12Resource>, Some(&uav_rg16f), cpu(12));
-        host.device.CreateUnorderedAccessView(&targets.reactive_mask, None::<&ID3D12Resource>, Some(&uav_r8), cpu(13));
+        host.device.CreateUnorderedAccessView(&targets.hit_distance, None::<&ID3D12Resource>, Some(&uav_r16f), cpu(12));
+        host.device.CreateUnorderedAccessView(&targets.spec_mvec, None::<&ID3D12Resource>, Some(&uav_rg16f), cpu(13));
+        host.device.CreateUnorderedAccessView(&targets.reactive_mask, None::<&ID3D12Resource>, Some(&uav_r8), cpu(14));
         l.ResourceBarrier(&[
             transition(&targets.diffuse, REST_STATE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             transition(&targets.specular, REST_STATE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -1605,6 +1788,9 @@ pub(crate) fn unpack(
     if let Some(snap) = hit_snap {
         list.keep(&snap);
     }
+    if let Some((nr_tex, _, _)) = rt_nr_snap {
+        list.keep(&nr_tex);
+    }
     let before_transparency = if has_pre_trans {
         pre_trans.as_ref().map(|pt| {
             list.keep(pt);
@@ -1619,6 +1805,7 @@ pub(crate) fn unpack(
         tracing::info!(
             render = format_args!("{}x{}", render[0], render[1]),
             has_hit_distance = has_hit,
+            has_rt_nr,
             has_spec_mvec = has_spec_mv,
             has_pre_trans,
             has_env_brdf = has_camera,
@@ -1676,5 +1863,83 @@ mod tests {
         let bytecode = crate::host::compile(UNPACK_HLSL, s!("main"), s!("cs_5_1"))
             .expect("DLSS-RR UNPACK_HLSL failed to compile with D3DCompile");
         assert!(!bytecode.is_empty());
+    }
+
+    #[test]
+    fn decode_gpu_camera_preserves_xyz_axes_and_extracts_pos() {
+        // Construct a non-trivial rotated camera (yaw = 32 deg, pitch = -14 deg) so
+        // any X/Z swap immediately fails the axis checks.
+        let yaw = 32.0f64.to_radians();
+        let pitch = (-14.0f64).to_radians();
+        let right = [yaw.cos(), 0.0, -yaw.sin()];
+        let fwd = [yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos()];
+        let up = [
+            fwd[1] * right[2] - fwd[2] * right[1],
+            fwd[2] * right[0] - fwd[0] * right[2],
+            fwd[0] * right[1] - fwd[1] * right[0],
+        ];
+        let back = [-fwd[0], -fwd[1], -fwd[2]];
+        let inv_sx = 0.888_888_9f64;
+        let inv_sy = 0.500_000_0f64;
+        let cam_pos = [123.5f64, 42.25, -987.75];
+
+        // Pack Srv s1+8 matching SpatialFilter_Std (`63381c3250b287fa.ll` L387-484):
+        //   ray.x = ndc_x * b16 + ndc_y * b20 + b24
+        //   ray.y = ndc_x * b28 + ndc_y * b32 + b36
+        //   ray.z = ndc_x * b40 + ndc_y * b44 + b48
+        let mut rbuf = [0u8; 52];
+        let put_f32 = |buf: &mut [u8], off: usize, v: f64| {
+            buf[off..off + 4].copy_from_slice(&(v as f32).to_le_bytes());
+        };
+        // X row (bytes 16, 20, 24)
+        put_f32(&mut rbuf, 16, right[0] * inv_sx);
+        put_f32(&mut rbuf, 20, up[0] * inv_sy);
+        put_f32(&mut rbuf, 24, fwd[0]);
+        // Y row (bytes 28, 32, 36)
+        put_f32(&mut rbuf, 28, right[1] * inv_sx);
+        put_f32(&mut rbuf, 32, up[1] * inv_sy);
+        put_f32(&mut rbuf, 36, fwd[1]);
+        // Z row (bytes 40, 44, 48)
+        put_f32(&mut rbuf, 40, right[2] * inv_sx);
+        put_f32(&mut rbuf, 44, up[2] * inv_sy);
+        put_f32(&mut rbuf, 48, fwd[2]);
+
+        // Pack Cbv s1+152 as row-major world-to-view matrix.
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let mut cbuf_rm = [0u8; 176];
+        let w2v_rm = [
+            [right[0], up[0], back[0], 0.0],
+            [right[1], up[1], back[1], 0.0],
+            [right[2], up[2], back[2], 0.0],
+            [-dot(cam_pos, right), -dot(cam_pos, up), -dot(cam_pos, back), 1.0],
+        ];
+        for r in 0..4 {
+            for c in 0..4 {
+                put_f32(&mut cbuf_rm, (r * 4 + c) * 4, w2v_rm[r][c]);
+            }
+        }
+        let gpu = decode_gpu_camera_buffers(&rbuf, Some(&cbuf_rm)).expect("row-major GPU cam decode");
+        assert!(dot(gpu.right, right) > 0.99999, "right mismatch: {:?} vs {:?}", gpu.right, right);
+        assert!(dot(gpu.up, up) > 0.99999, "up mismatch: {:?} vs {:?}", gpu.up, up);
+        assert!(dot(gpu.back, back) > 0.99999, "back mismatch: {:?} vs {:?}", gpu.back, back);
+        assert!((gpu.inv_sx - inv_sx).abs() < 1e-5);
+        assert!((gpu.inv_sy - inv_sy).abs() < 1e-5);
+        let p = gpu.pos.expect("expected row-major pos");
+        for i in 0..3 {
+            assert!((p[i] - cam_pos[i]).abs() < 1e-3, "pos[{i}] mismatch: {} vs {}", p[i], cam_pos[i]);
+        }
+
+        // Also test column-major world-to-view storage (transposed).
+        let mut cbuf_cm = [0u8; 176];
+        for r in 0..4 {
+            for c in 0..4 {
+                put_f32(&mut cbuf_cm, (r * 4 + c) * 4, w2v_rm[c][r]);
+            }
+        }
+        let gpu_cm = decode_gpu_camera_buffers(&rbuf, Some(&cbuf_cm)).expect("col-major GPU cam decode");
+        let p_cm = gpu_cm.pos.expect("expected col-major pos");
+        for i in 0..3 {
+            assert!((p_cm[i] - cam_pos[i]).abs() < 1e-3, "cm pos[{i}] mismatch");
+        }
     }
 }
