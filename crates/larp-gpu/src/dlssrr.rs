@@ -424,7 +424,7 @@ fn rt_nr_wanted() -> bool {
 
 fn decode_gpu_camera_buffers(
     rbuf: &[u8; 52],
-    cbuf: Option<&[u8; 176]>,
+    prev_vp_buf: Option<&[u8; 64]>,
 ) -> Option<crate::dlssfg::GpuCameraOverride> {
     let f_at = |b: &[u8], off: usize| -> f64 {
         f64::from(f32::from_le_bytes(b[off..off + 4].try_into().unwrap_or_default()))
@@ -497,59 +497,36 @@ fn decode_gpu_camera_buffers(
     }
     let back = [-fwd[0], -fwd[1], -fwd[2]];
 
-    let mut pos = None;
-    let mut p160 = None;
-    if let Some(cbuf) = cbuf {
+    // Extract exact per-frame GPU camera displacement `d = curr_cam_pos - prev_cam_pos`
+    // from `Cbv s1+152` bytes `416..480` (`M_prev`, the row-vector `curr_cam_rel -> prev_clip`
+    // matrix proven in `71883e40620a567a.ll` L4084-4107, 4314-4341, 4881-4925):
+    //   prev_clip = [q.x, q.y, q.z, 1] * M_prev = (q + d) * A_prev
+    //   => d.x * [m00, m01, m03] + d.y * [m10, m11, m13] + d.z * [m20, m21, m23] = [m30, m31, m33]
+    // Solving the 3x3 system cancels sub-pixel jitter and RH/LH sign algebraically.
+    let mut delta_pos = None;
+    if let Some(pbuf) = prev_vp_buf {
         let mut m = [[0.0f64; 4]; 4];
         for r in 0..4 {
             for c in 0..4 {
-                m[r][c] = f_at(cbuf, (r * 4 + c) * 4);
+                m[r][c] = f_at(pbuf, (r * 4 + c) * 4);
             }
         }
-        if m.iter().flatten().all(|v| v.is_finite()) && (m[3][3] - 1.0).abs() < 1e-3 {
-            let r0 = [m[0][0], m[0][1], m[0][2]];
-            let r1 = [m[1][0], m[1][1], m[1][2]];
-            let r2 = [m[2][0], m[2][1], m[2][2]];
-            let c0 = [m[0][0], m[1][0], m[2][0]];
-            let c1 = [m[0][1], m[1][1], m[2][1]];
-            let c2 = [m[0][2], m[1][2], m[2][2]];
-            let row_major_affine =
-                m[0][3].abs() < 1e-3 && m[1][3].abs() < 1e-3 && m[2][3].abs() < 1e-3;
-            let col_major_affine =
-                m[3][0].abs() < 1e-3 && m[3][1].abs() < 1e-3 && m[3][2].abs() < 1e-3;
-            if row_major_affine {
-                if dot(r0, right) > 0.995 && dot(r1, up) > 0.995 {
-                    pos = Some([m[3][0], m[3][1], m[3][2]]);
-                } else if dot(c0, right) > 0.995
-                    && dot(c1, up) > 0.995
-                    && (norm(c2) - 1.0).abs() < 0.02
-                {
-                    let (tx, ty, tz) = (m[3][0], m[3][1], m[3][2]);
-                    pos = Some([
-                        -(tx * c0[0] + ty * c1[0] + tz * c2[0]),
-                        -(tx * c0[1] + ty * c1[1] + tz * c2[1]),
-                        -(tx * c0[2] + ty * c1[2] + tz * c2[2]),
-                    ]);
-                }
-            } else if col_major_affine {
-                if dot(c0, right) > 0.995 && dot(c1, up) > 0.995 {
-                    pos = Some([m[0][3], m[1][3], m[2][3]]);
-                } else if dot(r0, right) > 0.995
-                    && dot(r1, up) > 0.995
-                    && (norm(r2) - 1.0).abs() < 0.02
-                {
-                    let (tx, ty, tz) = (m[0][3], m[1][3], m[2][3]);
-                    pos = Some([
-                        -(tx * r0[0] + ty * r1[0] + tz * r2[0]),
-                        -(tx * r0[1] + ty * r1[1] + tz * r2[1]),
-                        -(tx * r0[2] + ty * r1[2] + tz * r2[2]),
-                    ]);
+        if m.iter().flatten().all(|v| v.is_finite()) {
+            let c0 = [m[0][0], m[0][1], m[0][3]];
+            let c1 = [m[1][0], m[1][1], m[1][3]];
+            let c2 = [m[2][0], m[2][1], m[2][3]];
+            let rhs = [m[3][0], m[3][1], m[3][3]];
+            let det = dot(c0, cross(c1, c2));
+            if det.abs() > 1e-6 {
+                let d = [
+                    dot(rhs, cross(c1, c2)) / det,
+                    dot(c0, cross(rhs, c2)) / det,
+                    dot(c0, cross(c1, rhs)) / det,
+                ];
+                if d.iter().all(|v| v.is_finite()) && norm(d) < 50.0 {
+                    delta_pos = Some(d);
                 }
             }
-        }
-        let cand = [f_at(cbuf, 160), f_at(cbuf, 164), f_at(cbuf, 168)];
-        if cand.iter().all(|v| v.is_finite()) {
-            p160 = Some(cand);
         }
     }
 
@@ -559,8 +536,7 @@ fn decode_gpu_camera_buffers(
         back,
         inv_sx,
         inv_sy,
-        pos,
-        p160,
+        delta_pos,
     })
 }
 
@@ -578,16 +554,17 @@ fn parse_gpu_camera(
     }
     let mut rbuf = [0u8; 52];
     crate::host::read_into(r_addr as *const u8, &mut rbuf);
-    let mut cbuf = [0u8; 176];
-    let has_cbuf = cam_cbv.is_some_and(|(c_addr, c_len)| {
-        if c_len >= 176 && crate::texture::committed(c_addr as *const u8, 176) {
-            crate::host::read_into(c_addr as *const u8, &mut cbuf);
+    let mut pbuf = [0u8; 64];
+    let has_pbuf = cam_cbv.is_some_and(|(c_addr, c_len)| {
+        let p_addr = c_addr.saturating_add(416);
+        if c_len >= 480 && crate::texture::committed(p_addr as *const u8, 64) {
+            crate::host::read_into(p_addr as *const u8, &mut pbuf);
             true
         } else {
             false
         }
     });
-    decode_gpu_camera_buffers(&rbuf, has_cbuf.then_some(&cbuf))
+    decode_gpu_camera_buffers(&rbuf, has_pbuf.then_some(&pbuf))
 }
 
 fn make_texture(
@@ -1042,6 +1019,7 @@ fn env_brdf_wanted() -> bool {
 }
 
 static PREV_VIEW: Mutex<Option<crate::dlssfg::ViewFrame>> = Mutex::new(None);
+static GPU_CAM_ORIGIN: Mutex<Option<[f64; 3]>> = Mutex::new(None);
 
 fn depth_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     match fmt {
@@ -1606,24 +1584,56 @@ pub(crate) fn unpack(
     let targets = pass.targets(&host.device, render)?;
     let (hit_snap, rt_nr_snap, gpu_cam) = take_hit_entry(vectors, depth);
     if let Some(gc) = &gpu_cam {
-        if let Some((synced, used_gpu_pos, align_min)) = view.try_with_gpu_camera(gc) {
-            *view = synced;
-            static GPU_CAM_BOUND: AtomicBool = AtomicBool::new(false);
-            if !GPU_CAM_BOUND.swap(true, Relaxed) {
-                tracing::info!(
-                    has_gpu_pos = used_gpu_pos,
-                    align_min = format_args!("{align_min:.5}"),
-                    "DLSS-RR: synchronized WorldToView/ViewToClip with command-list GPU camera buffer"
-                );
+        let cpu_pos = view.cam_pos();
+        let (origin, used_gpu_pos) = {
+            let mut slot = GPU_CAM_ORIGIN.lock().unwrap_or_else(|e| e.into_inner());
+            if reset {
+                *slot = None;
             }
-        } else {
-            static GPU_CAM_MISMATCH: AtomicBool = AtomicBool::new(false);
-            if !GPU_CAM_MISMATCH.swap(true, Relaxed) {
-                tracing::warn!(
-                    "DLSS-RR: GPU camera basis disagreed with CPU camera; keeping CPU camera matrices"
-                );
+            if let Some(d) = gc.delta_pos {
+                let d_len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                if d_len > 0.005 {
+                    static DELTA_LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !DELTA_LOGGED.swap(true, Relaxed) {
+                        tracing::info!(
+                            delta_m = format_args!("{d_len:.4}"),
+                            "DLSS-RR: tracking live per-frame GPU camera displacement from Cbv s1+152"
+                        );
+                    }
+                }
+                let next = match *slot {
+                    Some(prev) => {
+                        let cand = [prev[0] + d[0], prev[1] + d[1], prev[2] + d[2]];
+                        let dx = cand[0] - cpu_pos[0];
+                        let dy = cand[1] - cpu_pos[1];
+                        let dz = cand[2] - cpu_pos[2];
+                        if dx * dx + dy * dy + dz * dz <= 225.0 {
+                            cand
+                        } else {
+                            cpu_pos
+                        }
+                    }
+                    None => cpu_pos,
+                };
+                *slot = Some(next);
+                (next, true)
+            } else {
+                *slot = Some(cpu_pos);
+                (cpu_pos, false)
             }
+        };
+        let (synced, align_min) = view.with_gpu_camera_origin(gc, origin);
+        *view = synced;
+        static GPU_CAM_BOUND: AtomicBool = AtomicBool::new(false);
+        if !GPU_CAM_BOUND.swap(true, Relaxed) {
+            tracing::info!(
+                has_gpu_pos = used_gpu_pos,
+                align_min = format_args!("{align_min:.5}"),
+                "DLSS-RR: synchronized WorldToView/ViewToClip with command-list GPU camera buffer"
+            );
         }
+    } else if reset {
+        *GPU_CAM_ORIGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     let has_hit = hit_snap.is_some();
     let has_rt_nr = rt_nr_snap.as_ref().is_some_and(|(_, _, sz)| *sz == render);
@@ -1866,22 +1876,31 @@ mod tests {
     }
 
     #[test]
-    fn decode_gpu_camera_preserves_xyz_axes_and_extracts_pos() {
-        // Construct a non-trivial rotated camera (yaw = 32 deg, pitch = -14 deg) so
-        // any X/Z swap immediately fails the axis checks.
-        let yaw = 32.0f64.to_radians();
-        let pitch = (-14.0f64).to_radians();
-        let right = [yaw.cos(), 0.0, -yaw.sin()];
-        let fwd = [yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos()];
-        let up = [
-            fwd[1] * right[2] - fwd[2] * right[1],
-            fwd[2] * right[0] - fwd[0] * right[2],
-            fwd[0] * right[1] - fwd[1] * right[0],
-        ];
-        let back = [-fwd[0], -fwd[1], -fwd[2]];
+    fn decode_gpu_camera_preserves_xyz_axes_and_extracts_delta_pos() {
+        // Construct a non-trivial rotated current camera (yaw = 32 deg, pitch = -14 deg)
+        // and a rotated + orbited previous camera with sub-pixel projection jitter.
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let basis = |yaw_deg: f64, pitch_deg: f64| {
+            let yaw = yaw_deg.to_radians();
+            let pitch = pitch_deg.to_radians();
+            let right = [yaw.cos(), 0.0, -yaw.sin()];
+            let fwd = [yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos()];
+            let up = [
+                fwd[1] * right[2] - fwd[2] * right[1],
+                fwd[2] * right[0] - fwd[0] * right[2],
+                fwd[0] * right[1] - fwd[1] * right[0],
+            ];
+            let back = [-fwd[0], -fwd[1], -fwd[2]];
+            (right, up, fwd, back)
+        };
+        let (right, up, fwd, back) = basis(32.0, -14.0);
+        let (pright, pup, pfwd, _) = basis(27.5, -12.0);
         let inv_sx = 0.888_888_9f64;
         let inv_sy = 0.500_000_0f64;
-        let cam_pos = [123.5f64, 42.25, -987.75];
+        let sx = 1.0 / inv_sx;
+        let sy = 1.0 / inv_sy;
+        let delta = [0.34f64, -0.07, -0.21]; // curr_cam_pos - prev_cam_pos (third-person orbit)
+        let (jx, jy) = (0.0012f64, -0.0018f64); // sub-pixel projection jitter
 
         // Pack Srv s1+8 matching SpatialFilter_Std (`63381c3250b287fa.ll` L387-484):
         //   ray.x = ndc_x * b16 + ndc_y * b20 + b24
@@ -1891,55 +1910,48 @@ mod tests {
         let put_f32 = |buf: &mut [u8], off: usize, v: f64| {
             buf[off..off + 4].copy_from_slice(&(v as f32).to_le_bytes());
         };
-        // X row (bytes 16, 20, 24)
         put_f32(&mut rbuf, 16, right[0] * inv_sx);
         put_f32(&mut rbuf, 20, up[0] * inv_sy);
         put_f32(&mut rbuf, 24, fwd[0]);
-        // Y row (bytes 28, 32, 36)
         put_f32(&mut rbuf, 28, right[1] * inv_sx);
         put_f32(&mut rbuf, 32, up[1] * inv_sy);
         put_f32(&mut rbuf, 36, fwd[1]);
-        // Z row (bytes 40, 44, 48)
         put_f32(&mut rbuf, 40, right[2] * inv_sx);
         put_f32(&mut rbuf, 44, up[2] * inv_sy);
         put_f32(&mut rbuf, 48, fwd[2]);
 
-        // Pack Cbv s1+152 as row-major world-to-view matrix.
-        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let mut cbuf_rm = [0u8; 176];
-        let w2v_rm = [
-            [right[0], up[0], back[0], 0.0],
-            [right[1], up[1], back[1], 0.0],
-            [right[2], up[2], back[2], 0.0],
-            [-dot(cam_pos, right), -dot(cam_pos, up), -dot(cam_pos, back), 1.0],
+        // Pack Cbv s1+152 bytes 416..480: row-vector `curr_cam_rel -> prev_clip` with jitter:
+        //   prev_clip = [(q + delta) . pright * sx + (q + delta) . pfwd * jx,
+        //                (q + delta) . pup    * sy + (q + delta) . pfwd * jy,
+        //                z_clip,
+        //                (q + delta) . pfwd]
+        let row_for = |v: [f64; 3]| -> [f64; 4] {
+            let vx = dot(v, pright);
+            let vy = dot(v, pup);
+            let vz = dot(v, pfwd);
+            [vx * sx + vz * jx, vy * sy + vz * jy, 0.0, vz]
+        };
+        let m_prev = [
+            row_for([1.0, 0.0, 0.0]),
+            row_for([0.0, 1.0, 0.0]),
+            row_for([0.0, 0.0, 1.0]),
+            row_for(delta),
         ];
+        let mut pbuf = [0u8; 64];
         for r in 0..4 {
             for c in 0..4 {
-                put_f32(&mut cbuf_rm, (r * 4 + c) * 4, w2v_rm[r][c]);
+                put_f32(&mut pbuf, (r * 4 + c) * 4, m_prev[r][c]);
             }
         }
-        let gpu = decode_gpu_camera_buffers(&rbuf, Some(&cbuf_rm)).expect("row-major GPU cam decode");
+        let gpu = decode_gpu_camera_buffers(&rbuf, Some(&pbuf)).expect("GPU cam + delta decode");
         assert!(dot(gpu.right, right) > 0.99999, "right mismatch: {:?} vs {:?}", gpu.right, right);
         assert!(dot(gpu.up, up) > 0.99999, "up mismatch: {:?} vs {:?}", gpu.up, up);
         assert!(dot(gpu.back, back) > 0.99999, "back mismatch: {:?} vs {:?}", gpu.back, back);
         assert!((gpu.inv_sx - inv_sx).abs() < 1e-5);
         assert!((gpu.inv_sy - inv_sy).abs() < 1e-5);
-        let p = gpu.pos.expect("expected row-major pos");
+        let d = gpu.delta_pos.expect("expected exact GPU delta_pos");
         for i in 0..3 {
-            assert!((p[i] - cam_pos[i]).abs() < 1e-3, "pos[{i}] mismatch: {} vs {}", p[i], cam_pos[i]);
-        }
-
-        // Also test column-major world-to-view storage (transposed).
-        let mut cbuf_cm = [0u8; 176];
-        for r in 0..4 {
-            for c in 0..4 {
-                put_f32(&mut cbuf_cm, (r * 4 + c) * 4, w2v_rm[c][r]);
-            }
-        }
-        let gpu_cm = decode_gpu_camera_buffers(&rbuf, Some(&cbuf_cm)).expect("col-major GPU cam decode");
-        let p_cm = gpu_cm.pos.expect("expected col-major pos");
-        for i in 0..3 {
-            assert!((p_cm[i] - cam_pos[i]).abs() < 1e-3, "cm pos[{i}] mismatch");
+            assert!((d[i] - delta[i]).abs() < 1e-4, "delta[{i}] mismatch: {} vs {}", d[i], delta[i]);
         }
     }
 }

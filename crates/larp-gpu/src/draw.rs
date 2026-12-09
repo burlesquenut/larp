@@ -6969,10 +6969,10 @@ impl State {
             {
                 let rt_nr_src = srv_at(1, 88).unwrap_or(0);
                 let ray_buf = view_at(1, 8).and_then(|v| crate::descriptor::host::buffer_range(&v));
-                let cam_cbv = match view_at(1, 152) {
-                    Some(crate::descriptor::View::Constant(addr, len)) => Some((addr, u64::from(len))),
-                    _ => None,
-                };
+                let cam_cbv = view_at(1, 152).and_then(|v| match v {
+                    crate::descriptor::View::Constant(addr, len) => Some((addr, u64::from(len))),
+                    other => crate::descriptor::host::buffer_range(&other),
+                });
                 crate::dlssrr::snapshot_hit_distance(
                     list,
                     vectors,

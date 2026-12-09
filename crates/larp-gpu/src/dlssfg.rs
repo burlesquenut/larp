@@ -1145,35 +1145,30 @@ impl ViewFrame {
         single(&mul(&rel_to_prev_view, &prev.to_clip_f64))
     }
 
-    /// Replaces the CPU viewport-table camera axes, FOV scale, and (when matched)
-    /// world origin with the exact GPU render-frame camera constants bound to
+    /// World-space camera origin for this frame.
+    pub(crate) fn cam_pos(&self) -> [f64; 3] {
+        self.cam_pos
+    }
+
+    /// Replaces the CPU viewport-table camera axes, FOV scale, and origin with
+    /// the exact GPU render-frame camera constants bound to
     /// `CS_TemporalResolve2_Opaque_FrameStatistics` (`71883e40620a567a`).
     ///
-    /// Eliminates the 1-frame simulation-vs-render rotation skew noted in
-    /// [`ForStreamline::constants`] so DLSS-RR Preset F never invalidates specular
-    /// reflection history during camera turns. Returns `None` if the GPU basis
-    /// disagrees strongly with the CPU basis (safety guard against unexpected
-    /// buffer layout changes), or `Some((frame, used_gpu_pos, align_min_dot))`.
-    pub(crate) fn try_with_gpu_camera(&self, gpu: &GpuCameraOverride) -> Option<(Self, bool, f64)> {
+    /// Eliminates the 1-frame simulation-vs-render rotation & translation skew
+    /// noted in [`ForStreamline::constants`] so DLSS-RR Preset F never
+    /// invalidates specular reflection history during third-person camera orbits
+    /// or player movement. Returns `(frame, align_min_dot)`.
+    pub(crate) fn with_gpu_camera_origin(
+        &self,
+        gpu: &GpuCameraOverride,
+        origin: [f64; 3],
+    ) -> (Self, f64) {
         let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let dist2 = |a: [f64; 3], b: [f64; 3]| {
-            let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-            dx * dx + dy * dy + dz * dz
-        };
         let cpu_r = [f64::from(self.cam_right[0]), f64::from(self.cam_right[1]), f64::from(self.cam_right[2])];
         let cpu_u = [f64::from(self.cam_up[0]), f64::from(self.cam_up[1]), f64::from(self.cam_up[2])];
         let cpu_b = [f64::from(self.cam_back[0]), f64::from(self.cam_back[1]), f64::from(self.cam_back[2])];
         let align_min = dot(gpu.right, cpu_r).min(dot(gpu.up, cpu_u)).min(dot(gpu.back, cpu_b));
-        if align_min < 0.75 {
-            return None;
-        }
-        let (at, used_gpu_pos) = if let Some(p) = gpu.pos.filter(|p| dist2(*p, self.cam_pos) <= 2500.0) {
-            (p, true)
-        } else if let Some(p) = gpu.p160.filter(|p| dist2(*p, self.cam_pos) <= 2500.0) {
-            (p, true)
-        } else {
-            (self.cam_pos, false)
-        };
+        let at = origin;
         let (right, up, back) = (gpu.right, gpu.up, gpu.back);
         let sx = 1.0 / gpu.inv_sx;
         let sy = 1.0 / gpu.inv_sy;
@@ -1204,7 +1199,7 @@ impl ViewFrame {
             };
             [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]]
         };
-        Some((
+        (
             Self {
                 world_to_view: single(&from_world),
                 view_to_clip: single(&to_clip),
@@ -1220,14 +1215,14 @@ impl ViewFrame {
                 from_world_f64: from_world,
                 to_clip_f64: to_clip,
             },
-            used_gpu_pos,
             align_min,
-        ))
+        )
     }
 }
 
-/// GPU command-list-synchronized camera basis and position captured directly
-/// from the title's opaque RT resolve pass (`Srv s1+8` and `Cbv s1+152`).
+/// GPU command-list-synchronized camera basis and per-frame displacement
+/// captured directly from the title's opaque RT resolve pass (`Srv s1+8` and
+/// `Cbv s1+152` bytes `416..480`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GpuCameraOverride {
     pub right: [f64; 3],
@@ -1235,8 +1230,9 @@ pub(crate) struct GpuCameraOverride {
     pub back: [f64; 3],
     pub inv_sx: f64,
     pub inv_sy: f64,
-    pub pos: Option<[f64; 3]>,
-    pub p160: Option<[f64; 3]>,
+    /// Exact per-frame GPU camera displacement `curr_cam_pos - prev_cam_pos`
+    /// solved from `Cbv s1+152` bytes `416..480` (`curr_cam_rel -> prev_clip`).
+    pub delta_pos: Option<[f64; 3]>,
 }
 
 /// The current frame's camera frame (`WorldToView`, `ViewToClip`, and view-ray
