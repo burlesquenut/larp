@@ -388,7 +388,8 @@ unsafe impl Sync for HitSnapPool {}
 struct HitEntry {
     vectors: usize,
     depth: usize,
-    snap: ID3D12Resource,
+    snap: Option<ID3D12Resource>,
+    gpu_cam: Option<crate::dlssfg::GpuCameraOverride>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -398,6 +399,144 @@ unsafe impl Sync for HitEntry {}
 static HIT_POOL: Mutex<Option<HitSnapPool>> = Mutex::new(None);
 static HIT_RING: Mutex<Vec<HitEntry>> = Mutex::new(Vec::new());
 static HIT_NEXT: AtomicU32 = AtomicU32::new(0);
+
+fn parse_gpu_camera(
+    ray_buf: Option<(u64, u64)>,
+    cam_cbv: Option<(u64, u64)>,
+) -> Option<crate::dlssfg::GpuCameraOverride> {
+    static USE_CPU_CAM: OnceLock<bool> = OnceLock::new();
+    if *USE_CPU_CAM.get_or_init(|| std::env::var("LARP_DLSS_RR_CPU_CAM").as_deref() == Ok("1")) {
+        return None;
+    }
+    let (r_addr, r_len) = ray_buf?;
+    if r_len < 52 || !crate::texture::committed(r_addr as *const u8, 52) {
+        return None;
+    }
+    let mut rbuf = [0u8; 52];
+    crate::host::read_into(r_addr as *const u8, &mut rbuf);
+    let f_at = |b: &[u8], off: usize| -> f64 {
+        f64::from(f32::from_le_bytes(b[off..off + 4].try_into().unwrap_or_default()))
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let norm = |a: [f64; 3]| dot(a, a).sqrt();
+    // Exact byte layout proven from `SpatialFilter_Std` (`63381c3250b287fa.ll` L304-484)
+    // and `CS_TemporalResolve2_Opaque_FrameStatistics` (`71883e40620a567a.ll` L836-1047):
+    //   ray(ndc_x, ndc_y) = ndc_x * Vx + ndc_y * Vy + Vz
+    let vx = [f_at(&rbuf, 40), f_at(&rbuf, 28), f_at(&rbuf, 16)];
+    let vy = [f_at(&rbuf, 44), f_at(&rbuf, 32), f_at(&rbuf, 20)];
+    let vz = [f_at(&rbuf, 48), f_at(&rbuf, 36), f_at(&rbuf, 24)];
+    if !vx.iter().chain(&vy).chain(&vz).all(|v| v.is_finite()) {
+        return None;
+    }
+    let inv_sx = norm(vx);
+    let inv_sy = norm(vy);
+    let norm_vz = norm(vz);
+    if !(0.05..6.0).contains(&inv_sx)
+        || !(0.05..6.0).contains(&inv_sy)
+        || !(0.90..1.10).contains(&norm_vz)
+    {
+        return None;
+    }
+    let right0 = [vx[0] / inv_sx, vx[1] / inv_sx, vx[2] / inv_sx];
+    let up0 = [vy[0] / inv_sy, vy[1] / inv_sy, vy[2] / inv_sy];
+    if dot(right0, up0).abs() > 0.02 {
+        return None;
+    }
+    // Orthonormalize `(right, up, fwd)` in f64 (strips sub-pixel jitter from `vz`).
+    let mut fwd = cross(right0, up0);
+    let fwd_len = norm(fwd);
+    if fwd_len < 0.98 {
+        return None;
+    }
+    fwd = [fwd[0] / fwd_len, fwd[1] / fwd_len, fwd[2] / fwd_len];
+    if dot(fwd, vz) < 0.0 {
+        fwd = [-fwd[0], -fwd[1], -fwd[2]];
+    }
+    if (dot(fwd, vz) / norm_vz) < 0.995 {
+        return None;
+    }
+    let mut up = cross(fwd, right0);
+    let up_len = norm(up);
+    if up_len < 0.98 {
+        return None;
+    }
+    up = [up[0] / up_len, up[1] / up_len, up[2] / up_len];
+    if dot(up, up0) < 0.0 {
+        up = [-up[0], -up[1], -up[2]];
+    }
+    let mut right = cross(up, fwd);
+    let r_len = norm(right);
+    if r_len < 0.98 {
+        return None;
+    }
+    right = [right[0] / r_len, right[1] / r_len, right[2] / r_len];
+    if dot(right, right0) < 0.0 {
+        right = [-right[0], -right[1], -right[2]];
+    }
+    let back = [-fwd[0], -fwd[1], -fwd[2]];
+
+    let mut pos = None;
+    let mut p160 = None;
+    if let Some((c_addr, c_len)) = cam_cbv
+        && c_len >= 176
+        && crate::texture::committed(c_addr as *const u8, 176)
+    {
+        let mut cbuf = [0u8; 176];
+        crate::host::read_into(c_addr as *const u8, &mut cbuf);
+        let mut m = [[0.0f64; 4]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                m[r][c] = f_at(&cbuf, (r * 4 + c) * 4);
+            }
+        }
+        if m.iter().flatten().all(|v| v.is_finite())
+            && m[0][3].abs() < 1e-3
+            && m[1][3].abs() < 1e-3
+            && m[2][3].abs() < 1e-3
+            && (m[3][3] - 1.0).abs() < 1e-3
+        {
+            let r0 = [m[0][0], m[0][1], m[0][2]];
+            let r1 = [m[1][0], m[1][1], m[1][2]];
+            let c0 = [m[0][0], m[1][0], m[2][0]];
+            let c1 = [m[0][1], m[1][1], m[2][1]];
+            let c2 = [m[0][2], m[1][2], m[2][2]];
+            if dot(r0, right).abs() > 0.995 && dot(r1, up).abs() > 0.995 {
+                pos = Some([m[3][0], m[3][1], m[3][2]]);
+            } else if dot(c0, right).abs() > 0.995
+                && dot(c1, up).abs() > 0.995
+                && (norm(c2) - 1.0).abs() < 0.02
+            {
+                let (tx, ty, tz) = (m[3][0], m[3][1], m[3][2]);
+                pos = Some([
+                    -(tx * c0[0] + ty * c1[0] + tz * c2[0]),
+                    -(tx * c0[1] + ty * c1[1] + tz * c2[1]),
+                    -(tx * c0[2] + ty * c1[2] + tz * c2[2]),
+                ]);
+            }
+        }
+        let cand = [f_at(&cbuf, 160), f_at(&cbuf, 164), f_at(&cbuf, 168)];
+        if cand.iter().all(|v| v.is_finite()) {
+            p160 = Some(cand);
+        }
+    }
+
+    Some(crate::dlssfg::GpuCameraOverride {
+        right,
+        up,
+        back,
+        inv_sx,
+        inv_sy,
+        pos,
+        p160,
+    })
+}
 
 fn make_texture(
     device: &ID3D12Device,
@@ -457,95 +596,118 @@ fn hit_snap_texture(device: &ID3D12Device, half_size: [u32; 2]) -> Option<ID3D12
 }
 
 /// Snapshots the top-left `(W/2) x (H/2)` specular ray hit-distance subrect of
-/// `hit_src` (`Srv s1+16` of `71883e40620a567a`) before the title aliases it.
-/// Uses `CopyTextureRegion` + enhanced barriers on `hit_src` so the currently
-/// bound compute pipeline, root signature, and descriptor heaps stay intact.
-pub(crate) fn snapshot_hit_distance(list: &HostList, vectors: usize, depth: usize, hit_src: usize) {
-    if !hit_distance_wanted() || vectors == 0 || depth == 0 || hit_src == 0 {
+/// `hit_src` (`Srv s1+16` of `71883e40620a567a`) before the title aliases it,
+/// and captures the command-list-exact GPU camera basis/position from `Srv s1+8`
+/// and `Cbv s1+152`.
+pub(crate) fn snapshot_hit_distance(
+    list: &HostList,
+    vectors: usize,
+    depth: usize,
+    hit_src: usize,
+    ray_buf: Option<(u64, u64)>,
+    cam_cbv: Option<(u64, u64)>,
+) {
+    if !wanted() || vectors == 0 || depth == 0 {
         return;
     }
-    let Some(texture) = crate::resource::host_resource(hit_src as This) else { return };
-    let Some(host_texture) = crate::resource::host_copy(hit_src as This) else { return };
-    let Some(layout) = list.layout_now(&host_texture) else { return };
-    // SAFETY: a live D3D12 texture resource.
-    let desc = unsafe { texture.GetDesc() };
-    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
-        || desc.DepthOrArraySize != 1
-        || desc.MipLevels != 1
-        || desc.SampleDesc.Count != 1
-        || desc.Width < 2
-        || desc.Height < 2
-    {
+    let gpu_cam = parse_gpu_camera(ray_buf, cam_cbv);
+    let snap = (|| -> Option<ID3D12Resource> {
+        if !hit_distance_wanted() || hit_src == 0 {
+            return None;
+        }
+        let texture = crate::resource::host_resource(hit_src as This)?;
+        let host_texture = crate::resource::host_copy(hit_src as This)?;
+        let layout = list.layout_now(&host_texture)?;
+        // SAFETY: a live D3D12 texture resource.
+        let desc = unsafe { texture.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+            || desc.DepthOrArraySize != 1
+            || desc.MipLevels != 1
+            || desc.SampleDesc.Count != 1
+            || desc.Width < 2
+            || desc.Height < 2
+        {
+            return None;
+        }
+        let half_size = [(desc.Width as u32) / 2, desc.Height / 2];
+        let host = crate::host::host()?;
+        let snap = hit_snap_texture(&host.device, half_size)?;
+
+        let [to, back] = crate::barriers::around(
+            texture,
+            crate::barriers::WHOLE,
+            layout,
+            crate::barriers::ACCESS_COPY_SOURCE,
+        );
+        let src_box = D3D12_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: half_size[0],
+            bottom: half_size[1],
+            back: 1,
+        };
+        // SAFETY: `snap` and `texture` are live for the duration of this scope and kept
+        // alive on `list` below; `transmute_copy` populates `ManuallyDrop` without extra Drop.
+        unsafe {
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&snap),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.list.ResourceBarrier(&[transition(&snap, REST_STATE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+            list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box));
+            crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+            list.list.ResourceBarrier(&[transition(&snap, D3D12_RESOURCE_STATE_COPY_DEST, REST_STATE)]);
+        }
+        list.keep(&snap);
+        list.hold(Box::new(host_texture));
+
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Relaxed) {
+            tracing::info!(
+                half_size = format_args!("{}x{}", half_size[0], half_size[1]),
+                gpu_camera = gpu_cam.is_some(),
+                "DLSS-RR: captured first RT reflection SpecularHitDistance + GPU camera snapshot"
+            );
+        }
+        Some(snap)
+    })();
+
+    if snap.is_none() && gpu_cam.is_none() {
         return;
     }
-    let half_size = [(desc.Width as u32) / 2, desc.Height / 2];
-    let Some(host) = crate::host::host() else { return };
-    let Some(snap) = hit_snap_texture(&host.device, half_size) else { return };
-
-    let [to, back] = crate::barriers::around(
-        texture,
-        crate::barriers::WHOLE,
-        layout,
-        crate::barriers::ACCESS_COPY_SOURCE,
-    );
-    let src_box = D3D12_BOX {
-        left: 0,
-        top: 0,
-        front: 0,
-        right: half_size[0],
-        bottom: half_size[1],
-        back: 1,
-    };
-    // SAFETY: `snap` and `texture` are live for the duration of this scope and kept
-    // alive on `list` below; `transmute_copy` populates `ManuallyDrop` without extra Drop.
-    unsafe {
-        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&snap),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(texture),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        list.list.ResourceBarrier(&[transition(&snap, REST_STATE, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
-        list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box));
-        crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-        list.list.ResourceBarrier(&[transition(&snap, D3D12_RESOURCE_STATE_COPY_DEST, REST_STATE)]);
-    }
-    list.keep(&snap);
-    list.hold(Box::new(host_texture));
-
     let mut ring = HIT_RING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = ring.iter_mut().find(|e| e.vectors == vectors && e.depth == depth) {
         existing.snap = snap;
+        existing.gpu_cam = gpu_cam;
     } else {
         if ring.len() >= 8 {
             ring.remove(0);
         }
-        ring.push(HitEntry { vectors, depth, snap });
-    }
-
-    static LOGGED: AtomicBool = AtomicBool::new(false);
-    if !LOGGED.swap(true, Relaxed) {
-        tracing::info!(
-            half_size = format_args!("{}x{}", half_size[0], half_size[1]),
-            "DLSS-RR: captured first RT reflection SpecularHitDistance snapshot"
-        );
+        ring.push(HitEntry { vectors, depth, snap, gpu_cam });
     }
 }
 
-fn take_hit_snap(vectors: This, depth: This) -> Option<ID3D12Resource> {
-    if !hit_distance_wanted() {
-        return None;
-    }
+fn take_hit_entry(
+    vectors: This,
+    depth: This,
+) -> (Option<ID3D12Resource>, Option<crate::dlssfg::GpuCameraOverride>) {
     let (v, d) = (vectors as usize, depth as usize);
     let mut ring = HIT_RING.lock().unwrap_or_else(|e| e.into_inner());
-    let pos = ring.iter().rposition(|e| e.vectors == v && e.depth == d)?;
-    Some(ring.remove(pos).snap)
+    let Some(pos) = ring.iter().rposition(|e| e.vectors == v && e.depth == d) else {
+        return (None, None);
+    };
+    let entry = ring.remove(pos);
+    let snap = if hit_distance_wanted() { entry.snap } else { None };
+    (snap, entry.gpu_cam)
 }
 
 struct PreTransPool {
@@ -875,19 +1037,23 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     float rz = ((Flags & 8u) != 0u) ? d_hw : (1.0f - d_hw);
     bool valid_depth = ((Flags & 16u) != 0u) && ((Flags & 4u) != 0u) && (rz > 1e-6f) && isfinite(rz);
     float z_lin = valid_depth ? ((NearP * FarP) / (NearP + rz * (FarP - NearP))) : 0.0f;
+    float3 pos_c = z_lin * ray_unnorm;
+    float inv_w2 = 2.0f / float(Width);
+    float inv_h2 = 2.0f / float(Height);
 
-    // Depth-aware 3x3 Toksvig normal & roughness stabilization for grazing-angle
-    // surfaces (e.g. polished wood floors, wet asphalt edges) where 1080p normal/
-    // roughness maps alias pixel-to-pixel under sub-pixel jitter and cause DLSS-RR
-    // Preset F to preserve specular grain instead of denoising smoothly.
-    // Smooth mirrors/car paint (n_len ~ 1) and depth/normal edges stay razor-sharp.
+    // Plane-aware 3x3 Toksvig normal & roughness stabilization for grazing-angle
+    // surfaces (e.g. polished floors, car panels, doors viewed from an angle).
+    // Uses 3D plane-normal offset `abs(dot(n, pos_q - pos_c))` instead of raw
+    // `abs(zq - z_lin)` so steep grazing angles (`75-89 deg`, where `dz` per pixel
+    // grows as `tan(theta)`) stay 100% connected across the surface while true
+    // depth/silhouette edges remain razor-sharp.
     float3 n_out = n;
     float3 n_macro = n;
     float r_out = roughness;
     float flat_w = 1.0f;
     float toksvig_var = 0.0f;
     if ((Flags & 32u) != 0u && valid_depth) {
-        float z_eps = max(z_lin * 0.015f, 0.025f);
+        float plane_eps = max(z_lin * 0.015f, 0.025f);
         float3 n_sum = n * 2.0f;
         float r_sum = roughness * 2.0f;
         float w_sum = 2.0f;
@@ -904,13 +1070,16 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                 float rzq = ((Flags & 8u) != 0u) ? dq : (1.0f - dq);
                 if (rzq > 1e-6f && isfinite(rzq)) {
                     float zq = (NearP * FarP) / (NearP + rzq * (FarP - NearP));
-                    float dz = abs(zq - z_lin);
-                    if (dz < z_eps) {
+                    float q_ndc_x = (float(q.x) + 0.5f) * inv_w2 - 1.0f;
+                    float q_ndc_y = 1.0f - (float(q.y) + 0.5f) * inv_h2;
+                    float3 pos_q = zq * ((q_ndc_x * InvSx) * CamRight + (q_ndc_y * InvSy) * CamUp - CamBack);
+                    float dp = abs(dot(n, pos_q - pos_c));
+                    if (dp < plane_eps) {
                         float4 rt1q = gRT1.Load(int3(q, 0));
                         float3 nq = decode_oct24(rt1q);
                         float ndot = dot(n, nq);
                         if (ndot > 0.72f) {
-                            float wz = 1.0f - (dz / z_eps);
+                            float wz = 1.0f - (dp / plane_eps);
                             float wn = saturate((ndot - 0.72f) / 0.28f);
                             float ws = (dx == 0 || dy == 0) ? 1.0f : 0.707f;
                             float w = wz * wn * ws;
@@ -930,7 +1099,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         float toksvig_excess = max(toksvig - 0.01f, 0.0f);
         float r_toksvig = sqrt(saturate(r_filt * r_filt + toksvig_excess * 0.15f));
         float ndotv_filt = saturate(dot(n_filt, -ray_dir));
-        float grazing = saturate((0.80f - ndotv_filt) / 0.50f);
+        float grazing = saturate((0.85f - ndotv_filt) / 0.55f);
         float alias_w = saturate(toksvig * 14.0f);
         float filt_w = saturate(max(grazing * 0.96f, alias_w * 0.85f));
         n_macro = n_filt;
@@ -940,31 +1109,30 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         flat_w = saturate((n_len - 0.92f) / 0.07f);
     }
 
-    // Jitter-stable Fresnel EnvBRDF specular albedo: evaluated with the 3x3 macro
-    // normal `n_macro` and damped toward `f0` on rough/bumpy surfaces so sub-pixel
-    // normal-map jitter on dark painted doors/walls at grazing angles never causes
-    // DLSS-RR demodulation/remodulation shimmer while standing still.
+    // Jitter-stable grazing Fresnel EnvBRDF specular albedo: evaluated with the
+    // plane-filtered 3x3 macro normal `n_macro` down to `ndotv = 0.03` (~88.3 deg)
+    // so DLSS-RR's demodulation albedo matches the title's steep grazing Fresnel
+    // reflections instead of seeing un-demodulated bright highlights at oblique angles.
     float3 spec = f0;
     if ((Flags & 64u) != 0u && (Flags & 4u) != 0u && max(f0.x, max(f0.y, f0.z)) > 1e-4f) {
-        float ndotv = max(saturate(dot(n_macro, -ray_dir)), 0.18f);
+        float ndotv = max(saturate(dot(n_macro, -ray_dir)), 0.03f);
         float3 env_spec = env_brdf_approx(f0, r_out, ndotv);
-        float fresnel_keep = saturate((0.68f - r_out) / 0.35f) * saturate(1.0f - toksvig_var * 8.0f);
+        float fresnel_keep = saturate((0.82f - r_out) / 0.25f);
         spec = lerp(f0, env_spec, fresnel_keep);
     }
 
-    // Harmonic-mean bilateral 5x5 SpecularHitDistance fill (capped at 64m):
-    // - Harmonic mean `1 / avg(1/d)` rejects stochastic GGX sky-miss outliers (10000m)
-    //   when an adjacent ray hits nearby geometry (1-5m), preventing frame-to-frame
-    //   hit_d jumps that force Preset F to discard temporal history while stationary.
-    // - Emitted across all mirror, glossy, and semi-glossy surfaces (`r_out < 0.78`,
-    //   including polished wood/linoleum floors and wet asphalt edges); only truly
-    //   matte surfaces (`r_out >= 0.78`) fade to a steady 64m fallback.
+    // Plane-aware harmonic-mean bilateral 5x5 SpecularHitDistance fill (capped at 64m):
+    // - Uses 3D plane-normal offset `abs(dot(n_macro, pos_q - pos_c))` so oblique/grazing
+    //   car panels, wet asphalt, and polished floors keep full 5x5 neighbor support.
+    // - Emitted on mirrors, car paint, puddles, and polished floors (`r_out < 0.48`,
+    //   fade `0.36..0.48`); rough painted doors/walls (`r_out >= 0.48`) hold a steady
+    //   64m guide so wide-cone stochastic bounce rays never trigger disocclusion shimmer.
     float hit_d = 64.0f;
-    if ((Flags & 1u) != 0u && r_out < 0.78f) {
+    if ((Flags & 1u) != 0u && r_out < 0.48f) {
         int2 half_max = int2(max(int(Width >> 1u) - 1, 0), max(int(Height >> 1u) - 1, 0));
         int2 full_max = int2(int(Width) - 1, int(Height) - 1);
         int2 hc = clamp(int2(dtid.xy >> 1u), int2(0, 0), half_max);
-        float z_eps = valid_depth ? max(z_lin * 0.04f, 0.08f) : 1e9f;
+        float plane_eps = valid_depth ? max(z_lin * 0.04f, 0.08f) : 1e9f;
         float inv_d_sum = 0.0f;
         float w_total = 0.0f;
         [unroll]
@@ -984,7 +1152,11 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                             float rzq = ((Flags & 8u) != 0u) ? dq : (1.0f - dq);
                             if (rzq > 1e-6f && isfinite(rzq)) {
                                 float zq = (NearP * FarP) / (NearP + rzq * (FarP - NearP));
-                                float wz = saturate(1.0f - abs(zq - z_lin) / z_eps);
+                                float fq_ndc_x = (float(fq.x) + 0.5f) * inv_w2 - 1.0f;
+                                float fq_ndc_y = 1.0f - (float(fq.y) + 0.5f) * inv_h2;
+                                float3 pos_q = zq * ((fq_ndc_x * InvSx) * CamRight + (fq_ndc_y * InvSy) * CamUp - CamBack);
+                                float dp = abs(dot(n_macro, pos_q - pos_c));
+                                float wz = saturate(1.0f - dp / plane_eps);
                                 float3 nq = decode_oct24(gRT1.Load(int3(fq, 0)));
                                 float wn = saturate((dot(n_macro, nq) - 0.5f) / 0.5f);
                                 w *= (0.05f + 0.95f * wz * wn);
@@ -1000,7 +1172,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         }
         if (w_total > 0.0f && inv_d_sum > 1e-6f) {
             float h_dist = clamp(w_total / inv_d_sum, 0.12f, 64.0f);
-            float gloss_w = saturate((0.78f - r_out) / 0.16f);
+            float gloss_w = saturate((0.48f - r_out) / 0.12f);
             hit_d = lerp(64.0f, h_dist, gloss_w);
         }
     }
@@ -1244,7 +1416,7 @@ pub(crate) fn unpack(
     render: [u32; 2],
     mv_scale: [f32; 2],
     reset: bool,
-    view: &crate::dlssfg::ViewFrame,
+    view: &mut crate::dlssfg::ViewFrame,
 ) -> Option<Unpacked> {
     if GIVEN_UP.get().is_some() || render[0] == 0 || render[1] == 0 {
         return None;
@@ -1269,7 +1441,17 @@ pub(crate) fn unpack(
     let host = crate::host::host()?;
     let pass = pass(&host.device)?;
     let targets = pass.targets(&host.device, render)?;
-    let hit_snap = take_hit_snap(vectors, depth);
+    let (hit_snap, gpu_cam) = take_hit_entry(vectors, depth);
+    if let Some(gc) = &gpu_cam {
+        *view = view.with_gpu_camera(gc);
+        static GPU_CAM_BOUND: AtomicBool = AtomicBool::new(false);
+        if !GPU_CAM_BOUND.swap(true, Relaxed) {
+            tracing::info!(
+                has_gpu_pos = gc.pos.is_some(),
+                "DLSS-RR: synchronized WorldToView/ViewToClip with command-list GPU camera buffer"
+            );
+        }
+    }
     let has_hit = hit_snap.is_some();
     let pre_trans = take_before_transparency(color, depth);
     let has_pre_trans = pre_trans.is_some()

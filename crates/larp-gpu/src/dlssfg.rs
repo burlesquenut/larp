@@ -1144,6 +1144,86 @@ impl ViewFrame {
         ];
         single(&mul(&rel_to_prev_view, &prev.to_clip_f64))
     }
+
+    /// Replaces the CPU viewport-table camera axes, FOV scale, and (when matched)
+    /// world origin with the exact GPU render-frame camera constants bound to
+    /// `CS_TemporalResolve2_Opaque_FrameStatistics` (`71883e40620a567a`).
+    ///
+    /// Eliminates the 1-frame simulation-vs-render rotation skew noted in
+    /// [`ForStreamline::constants`] so DLSS-RR Preset F never invalidates specular
+    /// reflection history during camera turns.
+    pub(crate) fn with_gpu_camera(&self, gpu: &GpuCameraOverride) -> Self {
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let dist2 = |a: [f64; 3], b: [f64; 3]| {
+            let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+            dx * dx + dy * dy + dz * dz
+        };
+        let at = if let Some(p) = gpu.pos.filter(|p| dist2(*p, self.cam_pos) <= 2500.0) {
+            p
+        } else if let Some(p) = gpu.p160.filter(|p| dist2(*p, self.cam_pos) <= 2500.0) {
+            p
+        } else {
+            self.cam_pos
+        };
+        let (right, up, back) = (gpu.right, gpu.up, gpu.back);
+        let sx = 1.0 / gpu.inv_sx;
+        let sy = 1.0 / gpu.inv_sy;
+        let (near, far) = (f64::from(self.near), f64::from(self.far));
+        let mut from_world = [
+            [right[0], up[0], back[0], 0.0],
+            [right[1], up[1], back[1], 0.0],
+            [right[2], up[2], back[2], 0.0],
+            [-dot(at, right), -dot(at, up), -dot(at, back), 1.0],
+        ];
+        static USE_RH: OnceLock<bool> = OnceLock::new();
+        let use_rh = *USE_RH.get_or_init(|| std::env::var("LARP_DLSS_RR_RH").as_deref() == Ok("1"));
+        let to_clip = if use_rh {
+            let (a, b) = if self.depth_inverted {
+                (near / (far - near), near * far / (far - near))
+            } else {
+                (far / (near - far), near * far / (near - far))
+            };
+            [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]]
+        } else {
+            for row in &mut from_world {
+                row[2] = -row[2];
+            }
+            let (a, b) = if self.depth_inverted {
+                (-near / (far - near), near * far / (far - near))
+            } else {
+                (far / (far - near), -near * far / (far - near))
+            };
+            [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]]
+        };
+        Self {
+            world_to_view: single(&from_world),
+            view_to_clip: single(&to_clip),
+            cam_right: [right[0] as f32, right[1] as f32, right[2] as f32],
+            cam_up: [up[0] as f32, up[1] as f32, up[2] as f32],
+            cam_back: [back[0] as f32, back[1] as f32, back[2] as f32],
+            inv_sx: gpu.inv_sx as f32,
+            inv_sy: gpu.inv_sy as f32,
+            near: self.near,
+            far: self.far,
+            depth_inverted: self.depth_inverted,
+            cam_pos: at,
+            from_world_f64: from_world,
+            to_clip_f64: to_clip,
+        }
+    }
+}
+
+/// GPU command-list-synchronized camera basis and position captured directly
+/// from the title's opaque RT resolve pass (`Srv s1+8` and `Cbv s1+152`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GpuCameraOverride {
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub back: [f64; 3],
+    pub inv_sx: f64,
+    pub inv_sy: f64,
+    pub pos: Option<[f64; 3]>,
+    pub p160: Option<[f64; 3]>,
 }
 
 /// The current frame's camera frame (`WorldToView`, `ViewToClip`, and view-ray

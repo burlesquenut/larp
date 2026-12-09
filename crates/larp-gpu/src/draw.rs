@@ -6951,12 +6951,15 @@ impl State {
             return false;
         }
         if kind == DISPATCH
-            && crate::dlssrr::hit_distance_wanted()
+            && crate::dlssrr::wanted()
             && p.stages.first().is_some_and(|s| s.shader.hash == "71883e40620a567a")
         {
-            let srv_at = |slot: usize, dwords: u64| -> Option<usize> {
+            let view_at = |slot: usize, dwords: u64| -> Option<crate::descriptor::View> {
                 let Root::Table(base) = *self.roots_ref(true).get(slot)? else { return None };
-                match crate::descriptor::view(base + dwords * 4)? {
+                crate::descriptor::view(base + dwords * 4)
+            };
+            let srv_at = |slot: usize, dwords: u64| -> Option<usize> {
+                match view_at(slot, dwords)? {
                     crate::descriptor::View::Shader(r, _) => Some(r),
                     _ => None,
                 }
@@ -6964,7 +6967,12 @@ impl State {
             if let (Some(vectors), Some(depth), Some(hit_src)) =
                 (srv_at(0, 528), srv_at(0, 448), srv_at(1, 16))
             {
-                crate::dlssrr::snapshot_hit_distance(list, vectors, depth, hit_src);
+                let ray_buf = view_at(1, 8).and_then(|v| crate::descriptor::host::buffer_range(&v));
+                let cam_cbv = match view_at(1, 152) {
+                    Some(crate::descriptor::View::Constant(addr, len)) => Some((addr, u64::from(len))),
+                    _ => None,
+                };
+                crate::dlssrr::snapshot_hit_distance(list, vectors, depth, hit_src, ray_buf, cam_cbv);
             }
         }
         #[cfg(feature = "diagnostics")]

@@ -1768,9 +1768,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let fov: f32 = read(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
         let rr_inputs = if ngx.rr_available {
-            crate::dlssfg::current_view_frame(planes, fov, depth_inverted, render).and_then(|vf| {
-                crate::dlssrr::unpack(list, state, title_color, title_vectors, title_depth, render, scale, reset, &vf)
-                    .map(|unpacked| (unpacked, vf.world_to_view, vf.view_to_clip))
+            crate::dlssfg::current_view_frame(planes, fov, depth_inverted, render).and_then(|mut vf| {
+                crate::dlssrr::unpack(
+                    list,
+                    state,
+                    title_color,
+                    title_vectors,
+                    title_depth,
+                    render,
+                    scale,
+                    reset,
+                    &mut vf,
+                )
+                .map(|unpacked| (unpacked, vf.world_to_view, vf.view_to_clip))
             })
         } else {
             None
