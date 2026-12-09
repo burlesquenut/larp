@@ -706,14 +706,17 @@ const VIEWS_PER_PASS: u32 = 14;
 const RING_SLOTS: u32 = 16;
 const TOTAL_VIEWS: u32 = VIEWS_PER_PASS * RING_SLOTS;
 
-/// GPU-anchored parallax-delta `MotionVectorsReflection` / `GBuffer.SpecularMvec`
-/// (`LARP_DLSS_RR_SPEC_MV=0` to disable; ON by default).
+/// Opt-in analytic flat-mirror `MotionVectorsReflection` / `GBuffer.SpecularMvec`
+/// (`LARP_DLSS_RR_SPEC_MV=1`). Off by default because flat-mirror virtual points
+/// pull temporal history off curved convex surfaces (car roofs/hoods/fenders)
+/// during third-person camera orbits; Preset F tracks curvature natively from
+/// `GBuffer.Normals` + `Depth` + `DLSSD.SpecularHitDistance` + camera matrices.
 fn spec_mv_wanted() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
     let env_ok = *ENV.get_or_init(|| {
-        !std::env::var("LARP_DLSS_RR_SPEC_MV")
+        std::env::var("LARP_DLSS_RR_SPEC_MV")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     });
     env_ok && hit_distance_wanted()
 }
@@ -879,8 +882,10 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     // Preset F to preserve specular grain instead of denoising smoothly.
     // Smooth mirrors/car paint (n_len ~ 1) and depth/normal edges stay razor-sharp.
     float3 n_out = n;
+    float3 n_macro = n;
     float r_out = roughness;
     float flat_w = 1.0f;
+    float toksvig_var = 0.0f;
     if ((Flags & 32u) != 0u && valid_depth) {
         float z_eps = max(z_lin * 0.015f, 0.025f);
         float3 n_sum = n * 2.0f;
@@ -924,35 +929,43 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         float toksvig = saturate((1.0f - n_len) / max(n_len, 0.25f));
         float r_toksvig = sqrt(saturate(r_filt * r_filt + toksvig * 0.65f));
         float ndotv_filt = saturate(dot(n_filt, -ray_dir));
-        float grazing = saturate((0.75f - ndotv_filt) / 0.45f);
-        float alias_w = saturate(toksvig * 12.0f);
-        float filt_w = saturate(max(grazing * 0.85f, alias_w * 0.75f));
+        float grazing = saturate((0.80f - ndotv_filt) / 0.50f);
+        float alias_w = saturate(toksvig * 14.0f);
+        float filt_w = saturate(max(grazing * 0.96f, alias_w * 0.85f));
+        n_macro = n_filt;
+        toksvig_var = toksvig;
         n_out = normalize(lerp(n, n_filt, filt_w));
         r_out = lerp(roughness, r_toksvig, filt_w);
         flat_w = saturate((n_len - 0.92f) / 0.07f);
     }
 
-    // View-dependent Fresnel EnvBRDF specular albedo for DLSS-RR using stabilized
-    // normal/roughness and a soft grazing NdotV floor to prevent demodulation spikes.
+    // Jitter-stable Fresnel EnvBRDF specular albedo: evaluated with the 3x3 macro
+    // normal `n_macro` and damped toward `f0` on rough/bumpy surfaces so sub-pixel
+    // normal-map jitter on dark painted doors/walls at grazing angles never causes
+    // DLSS-RR demodulation/remodulation shimmer while standing still.
     float3 spec = f0;
     if ((Flags & 64u) != 0u && (Flags & 4u) != 0u && max(f0.x, max(f0.y, f0.z)) > 1e-4f) {
-        float ndotv = max(saturate(dot(n_out, -ray_dir)), 0.12f);
-        spec = env_brdf_approx(f0, r_out, ndotv);
+        float ndotv = max(saturate(dot(n_macro, -ray_dir)), 0.18f);
+        float3 env_spec = env_brdf_approx(f0, r_out, ndotv);
+        float fresnel_keep = saturate((0.60f - r_out) / 0.35f) * saturate(1.0f - toksvig_var * 8.0f);
+        spec = lerp(f0, env_spec, fresnel_keep);
     }
 
-    // Depth- and normal-aware bilateral 5x5 SpecularHitDistance fill over the
-    // sparse half-res 0.25-spp RT reflection hitT buffer. Avoids both edge bleed
-    // (sky vs geometry) and the 0.0m contact-hit clamp cliff on grazing/polished
-    // surfaces whose roughness rises above 0.48.
-    float hit_d = 10000.0f;
-    if ((Flags & 1u) != 0u) {
+    // Harmonic-mean bilateral 5x5 SpecularHitDistance fill (capped at 64m):
+    // - Harmonic mean `1 / avg(1/d)` rejects stochastic GGX sky-miss outliers (10000m)
+    //   when an adjacent ray hits nearby geometry (1-5m), preventing frame-to-frame
+    //   hit_d jumps that force Preset F to discard temporal history while stationary.
+    // - Only emitted on glossy/semi-glossy surfaces (`r_out < 0.42`); rough painted
+    //   doors/walls (`r_out >= 0.42`) hold a steady 64m guide so wide-cone stochastic
+    //   bounce rays never trigger false reflection disocclusions at grazing angles.
+    float hit_d = 64.0f;
+    if ((Flags & 1u) != 0u && r_out < 0.42f) {
         int2 half_max = int2(max(int(Width >> 1u) - 1, 0), max(int(Height >> 1u) - 1, 0));
         int2 full_max = int2(int(Width) - 1, int(Height) - 1);
         int2 hc = clamp(int2(dtid.xy >> 1u), int2(0, 0), half_max);
         float z_eps = valid_depth ? max(z_lin * 0.04f, 0.08f) : 1e9f;
-        float geom_sum = 0.0f;
-        float geom_w = 0.0f;
-        float sky_w = 0.0f;
+        float inv_d_sum = 0.0f;
+        float w_total = 0.0f;
         [unroll]
         for (int dy = -2; dy <= 2; ++dy) {
             [unroll]
@@ -962,7 +975,8 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                 if (isfinite(raw_hit)) {
                     float d = abs(raw_hit);
                     if (d > 0.001f) {
-                        float w = (dx == 0 && dy == 0) ? 4.0f : (1.0f / (1.0f + 0.5f * float(dx * dx + dy * dy)));
+                        float d_clamped = clamp(d, 0.12f, 64.0f);
+                        float w = (dx == 0 && dy == 0) ? 3.0f : (1.0f / (1.0f + 0.5f * float(dx * dx + dy * dy)));
                         if (valid_depth && (dx != 0 || dy != 0)) {
                             int2 fq = clamp(q * 2, int2(0, 0), full_max);
                             float dq = gDepth.Load(int3(fq, 0));
@@ -971,26 +985,22 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                                 float zq = (NearP * FarP) / (NearP + rzq * (FarP - NearP));
                                 float wz = saturate(1.0f - abs(zq - z_lin) / z_eps);
                                 float3 nq = decode_oct24(gRT1.Load(int3(fq, 0)));
-                                float wn = saturate((dot(n, nq) - 0.5f) / 0.5f);
+                                float wn = saturate((dot(n_macro, nq) - 0.5f) / 0.5f);
                                 w *= (0.05f + 0.95f * wz * wn);
                             } else {
                                 w *= 0.05f;
                             }
                         }
-                        if (d >= 9000.0f) {
-                            sky_w += w;
-                        } else {
-                            geom_sum += d * w;
-                            geom_w += w;
-                        }
+                        inv_d_sum += w / d_clamped;
+                        w_total += w;
                     }
                 }
             }
         }
-        if (geom_w > 0.0f && geom_w >= sky_w * 0.35f) {
-            hit_d = clamp(geom_sum / geom_w, 0.01f, 10000.0f);
-        } else {
-            hit_d = 10000.0f;
+        if (w_total > 0.0f && inv_d_sum > 1e-6f) {
+            float h_dist = clamp(w_total / inv_d_sum, 0.12f, 64.0f);
+            float gloss_w = saturate((0.42f - r_out) / 0.12f);
+            hit_d = lerp(64.0f, h_dist, gloss_w);
         }
     }
 

@@ -277,9 +277,19 @@ static ASKED_RT_BLEND_CAP: std::sync::atomic::AtomicU32 =
 
 /// Configures the optional opaque RT reflection temporal blend cap from
 /// `settings.ini` before shader translation (`None` = keep stock denoiser).
-/// Environment variables (`LARP_DLSS_RR_RT_BLEND`, `LARP_DLSS_RR_RAW_RT`) win.
+///
+/// Note on `raw` (`c <= 0.0`): the title traces opaque RT reflections on a
+/// 4-frame half-res checkerboard (`0.25` of half-res = 1 ray per 16 render pixels
+/// per frame). A literal `0.0` weight discards 3 of the 4 checkerboard phases so
+/// 15 of 16 render pixels have zero rays during camera motion. Unless
+/// `LARP_DLSS_RR_TRUE_RAW=1` is set, `c <= 0.0` clamps temporal history to `0.60`
+/// (~3-4 frames = one complete 4-phase checkerboard cycle, ~50 ms at 60 fps vs
+/// stock `0.98` ~830 ms) so Preset F receives full 1-ray-per-pixel coverage during
+/// movement with zero ghosting trails.
 pub fn set_rt_temporal_blend_cap(cap: Option<f32>) {
+    let true_raw = std::env::var("LARP_DLSS_RR_TRUE_RAW").as_deref() == Ok("1");
     let bits = match cap {
+        Some(c) if c.is_finite() && c <= 0.0 && !true_raw => 0.60f32.to_bits(),
         Some(c) if c.is_finite() && c < 0.999 => c.clamp(0.0, 0.99).to_bits(),
         _ => u32::MAX,
     };
