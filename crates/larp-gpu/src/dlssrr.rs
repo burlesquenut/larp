@@ -186,23 +186,20 @@ pub(crate) fn rt_blend_cap() -> Option<f32> {
     if bits == u32::MAX { None } else { Some(f32::from_bits(bits)) }
 }
 
-/// Returns `true` when an indirect compute dispatch should be skipped because
-/// `LARP_DLSS_RR_RT_BLEND < 1.0` is active.
+/// Returns `true` only if `LARP_DLSS_RR_SKIP_HOLEFILL=1` is explicitly set for debugging.
+///
+/// DXIL disassembly of `dce085c07b9414b6` and `6fad2980c2774c90` confirmed that they are
+/// NOT temporal blurs: `dce085c07b9414b6` is the single-frame bilateral hole-fill for the
+/// 3-of-4 untraced 0.25-spp checkerboard pixels on disoccluded/1-sample tiles, and
+/// `6fad2980c2774c90` is a 1x1 NaN/Inf clamp + R9G9B9E5 writeback into the reflection
+/// lighting texture. Skipping them in `raw`/`blend` left 0,0,0 / NaN flickering black dots
+/// on reflections and starved DLSS-RR Preset F of 75% of ray samples during camera motion.
 pub(crate) fn skip_rt_post_blur(hash: &str) -> bool {
-    let Some(cap) = rt_blend_cap() else {
-        return false;
-    };
-    if !matches!(hash, "dce085c07b9414b6" | "6fad2980c2774c90") {
+    if !matches!(hash, "dce085c07b9414b6" | "6fad2980c2774c90") || rt_blend_cap().is_none() {
         return false;
     }
-    static LOGGED: AtomicBool = AtomicBool::new(false);
-    if !LOGGED.swap(true, Relaxed) {
-        tracing::info!(
-            cap,
-            "DLSS-RR: bypassing opaque RT reflection disocclusion blur (dce085c07b9414b6, 6fad2980c2774c90); opaque temporal history capped at {cap:.2}"
-        );
-    }
-    true
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| std::env::var("LARP_DLSS_RR_SKIP_HOLEFILL").as_deref() == Ok("1"))
 }
 
 /// Opt-in bypass of `DenoiseShadowMaskLDSPacked` (`0ea6fac38d096770`),
@@ -709,16 +706,14 @@ const VIEWS_PER_PASS: u32 = 14;
 const RING_SLOTS: u32 = 16;
 const TOTAL_VIEWS: u32 = VIEWS_PER_PASS * RING_SLOTS;
 
-/// Opt-in analytic flat-mirror `GBuffer.SpecularMvec` (`LARP_DLSS_RR_SPEC_MV=1`).
-/// Off by default so DLSS-RR Preset F uses its native jitter- and curvature-aware
-/// virtual reflection reprojection from `GBuffer.Normals` + `Depth` +
-/// `DLSSD.SpecularHitDistance` + left-handed `WorldToViewMatrix` / `ViewToClipMatrix`.
+/// GPU-anchored parallax-delta `MotionVectorsReflection` / `GBuffer.SpecularMvec`
+/// (`LARP_DLSS_RR_SPEC_MV=0` to disable; ON by default).
 fn spec_mv_wanted() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
     let env_ok = *ENV.get_or_init(|| {
-        std::env::var("LARP_DLSS_RR_SPEC_MV")
+        !std::env::var("LARP_DLSS_RR_SPEC_MV")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     });
     env_ok && hit_distance_wanted()
 }
@@ -885,6 +880,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     // Smooth mirrors/car paint (n_len ~ 1) and depth/normal edges stay razor-sharp.
     float3 n_out = n;
     float r_out = roughness;
+    float flat_w = 1.0f;
     if ((Flags & 32u) != 0u && valid_depth) {
         float z_eps = max(z_lin * 0.015f, 0.025f);
         float3 n_sum = n * 2.0f;
@@ -933,6 +929,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         float filt_w = saturate(max(grazing * 0.85f, alias_w * 0.75f));
         n_out = normalize(lerp(n, n_filt, filt_w));
         r_out = lerp(roughness, r_toksvig, filt_w);
+        flat_w = saturate((n_len - 0.92f) / 0.07f);
     }
 
     // View-dependent Fresnel EnvBRDF specular albedo for DLSS-RR using stabilized
@@ -1012,13 +1009,14 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         react = saturate((peak_diff / (peak_col + 0.05f) - 0.03f) * 1.6f);
     }
 
-    // Analytic GBuffer.SpecularMvec: virtual-reflection-point reprojection using
-    // camera-relative previous view-projection matrix, hardware depth, and hit_d.
-    // Strongest on sharp glossy reflections (< 0.22), fading smoothly to surface MVs
-    // by roughness 0.42 so semi-rough floors do not get noisy parallax MV jumps.
+    // GPU-anchored parallax-delta SpecularMvec (`MotionVectorsReflection` / `GBuffer.SpecularMvec`):
+    // adds ONLY `(prev_virt_px - prev_surf_px)` onto the GPU's frame-exact `surf_mv_px`.
+    // Sub-pixel jitter and `curr_px` cancel identically, pure camera rotation yields zero
+    // parallax delta (100% immune to CPU camera-thread lag during mouse turns), and camera
+    // translation shifts cleanly by virtual reflection depth (`z_lin + hit_d`).
     float2 surf_mv_raw = gMotionVectors.Load(p);
     float2 spec_mv_raw = surf_mv_raw;
-    if ((Flags & 2u) != 0u && valid_depth && hit_d > 0.001f && r_out < 0.42f) {
+    if ((Flags & 2u) != 0u && valid_depth && hit_d > 0.001f && r_out < 0.55f) {
         float3 rel_pos = z_lin * ray_unnorm;
         float4 prev_surf_clip = rel_pos.x * PrevM0 + rel_pos.y * PrevM1 + rel_pos.z * PrevM2 + PrevM3;
         float4 prev_virt_clip;
@@ -1030,7 +1028,6 @@ void main(uint3 dtid : SV_DispatchThreadID) {
             prev_virt_clip = rel_virt.x * PrevM0 + rel_virt.y * PrevM1 + rel_virt.z * PrevM2 + PrevM3;
         }
         if (prev_surf_clip.w > 1e-4f && prev_virt_clip.w > 1e-4f) {
-            float2 curr_px = float2(dtid.xy) + 0.5f;
             float2 prev_surf_ndc = prev_surf_clip.xy / prev_surf_clip.w;
             float2 prev_surf_px = float2(
                 (prev_surf_ndc.x * 0.5f + 0.5f) * float(Width),
@@ -1042,16 +1039,11 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                 (0.5f - prev_virt_ndc.y * 0.5f) * float(Height)
             );
             float2 surf_mv_px = surf_mv_raw * MvScale;
-            float2 static_mv_px = prev_surf_px - curr_px;
-            float2 virt_mv_px = prev_virt_px - curr_px;
-            float2 obj_mv_px = surf_mv_px - static_mv_px;
-            float dyn_w = is_sky ? 0.0f : saturate(z_lin / (z_lin + hit_d));
-            float2 target_mv_px = virt_mv_px + obj_mv_px * dyn_w;
-            float2 diff_px = target_mv_px - surf_mv_px;
-            float max_delta = float(Width) * 0.5f;
-            if (all(isfinite(target_mv_px)) && dot(diff_px, diff_px) <= max_delta * max_delta) {
-                float spec_w = saturate((0.42f - r_out) / 0.20f);
-                float2 out_mv_px = lerp(surf_mv_px, target_mv_px, spec_w);
+            float2 parallax_px = prev_virt_px - prev_surf_px;
+            float max_delta = float(Width) * 0.35f;
+            if (all(isfinite(parallax_px)) && dot(parallax_px, parallax_px) <= max_delta * max_delta) {
+                float spec_w = saturate((0.55f - r_out) / 0.25f) * flat_w;
+                float2 out_mv_px = surf_mv_px + parallax_px * spec_w;
                 spec_mv_raw = out_mv_px * InvMvScale;
             }
         }
@@ -1467,6 +1459,7 @@ pub(crate) fn unpack(
             );
         }
     }
+    let use_reactive = std::env::var("LARP_DLSS_RR_REACTIVE").as_deref() == Ok("1");
     Some(Unpacked {
         diffuse: targets.diffuse.as_raw(),
         specular: targets.specular.as_raw(),
@@ -1474,7 +1467,7 @@ pub(crate) fn unpack(
         hit_distance: has_hit.then(|| targets.hit_distance.as_raw()),
         spec_mvec: has_spec_mv.then(|| targets.spec_mvec.as_raw()),
         before_transparency,
-        reactive_mask: has_pre_trans.then(|| targets.reactive_mask.as_raw()),
+        reactive_mask: (has_pre_trans && use_reactive).then(|| targets.reactive_mask.as_raw()),
         _hold_pre_trans: pre_trans,
         _hold: targets,
     })
