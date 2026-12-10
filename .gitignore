@@ -3,3 +3,5 @@
 /game-dir.txt
 /nvprofile-checked.txt
 /.linux-build/
+/linux/hooks/
+/linux/extra.env

@@ -10,7 +10,10 @@ developer or publisher.
 
 ## Running
 
-This repository is source only. Build it as described under "Building", then:
+This repository is source only. Build it as described under "Building", then see
+`linux/README.md` for running on Linux (Proton via umu-run).
+
+Windows:
 
 1. `configure.cmd`: once, names the game: its folder, or its program (the
    `.exe`) when the folder has more than one. It also puts Microsoft's
