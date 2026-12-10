@@ -1183,6 +1183,11 @@ pub(crate) fn frame(hwnd: HWND) {
 
 /// The card scheduler's priority class of this process, or the refusal's status.
 fn gpu_class() -> Result<i32, i32> {
+    // Wine/Proton has no D3DKMTGetProcessSchedulingPriorityClass: calling Wine's stub aborts the
+    // process. The class is only reported, so under Wine it is "not told".
+    if crate::host::on_wine() {
+        return Err(-1);
+    }
     let mut class = 0i32;
     // SAFETY: this process's pseudo handle and a place for the answer.
     let status = unsafe { D3DKMTGetProcessSchedulingPriorityClass(GetCurrentProcess(), &mut class) };
@@ -1194,6 +1199,7 @@ fn class_name(class: Result<i32, i32>) -> String {
         Ok(c) => ["idle", "below normal", "normal", "above normal", "high", "realtime"]
             .get(c as usize)
             .map_or_else(|| format!("{c}"), |n| (*n).to_owned()),
+        Err(-1) => "not told (not available under Wine)".to_owned(),
         Err(status) => format!("not told (status {status:#x})"),
     }
 }
@@ -1227,6 +1233,9 @@ pub(crate) fn start() {
     };
     let said = match asked {
         // SAFETY: this process's pseudo handle and a class of the documented list.
+        Some((name, _)) if crate::host::on_wine() => {
+            format!("; asked for {name} (LARP_GPU_CLASS): not available under Wine, nothing asked")
+        }
         Some((name, class)) => match unsafe { D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), class) } {
             0 => format!("; asked for {name} (LARP_GPU_CLASS): taken, now {}", class_name(gpu_class())),
             status => format!("; asked for {name} (LARP_GPU_CLASS): refused (status {status:#x}), still {}", class_name(gpu_class())),
