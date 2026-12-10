@@ -31,10 +31,20 @@ class ParseLaunchPs1(unittest.TestCase):
         self.assertEqual(self.s.switches['LARP_DEFER'], '1')
 
     def test_extra_upscaler_dlss(self):
-        self.assertEqual(self.s.extra['upscaler'].sets['dlss'], ('LARP_UPSCALER', 'dlss'))
+        self.assertEqual(self.s.extra['upscaler'].sets['dlss'], [('LARP_UPSCALER', 'dlss')])
+
+    def test_extra_multi_pair_sets(self):
+        # pipeline_compile 'sync' sets two switches (as launch.ps1 has it since v1.0.6)
+        self.assertEqual(self.s.extra['pipeline_compile'].sets['sync'],
+                         [('LARP_COMPILE_ASYNC', 'off'), ('LARP_PIPE_SKIP', 'off')])
+
+    def test_real_options_ini_parses(self):
+        opt = launch.parse_options_ini(launch.OPTIONS_INI.read_text(encoding='utf-8-sig'), self.s)
+        self.assertEqual(opt['pipeline_compile'], 'async')
+        self.assertEqual(opt['display_mode'], 'window')
 
     def test_extra_vignette_off(self):
-        self.assertEqual(self.s.extra['vignette'].sets['off'], ('LARP_NO_VIGNETTE', '1'))
+        self.assertEqual(self.s.extra['vignette'].sets['off'], [('LARP_NO_VIGNETTE', '1')])
         self.assertEqual(self.s.extra['vignette'].default, 'on')
 
     def test_opt_defaults(self):
@@ -81,11 +91,11 @@ class Env(unittest.TestCase):
         self.opt = dict(self.s.opt_defaults)
 
     def test_outer_larp_removed(self):
-        outer = {'LARP_OLD': '1', 'LARP_DEFER': '0', 'HOME': '/home/rt'}
+        outer = {'LARP_OLD': '1', 'LARP_DEFER': '0', 'HOME': '/home/user'}
         env = launch.build_env(outer, self.s, self.opt, release=REL, base=BASE)
         self.assertNotIn('LARP_OLD', env)
         self.assertEqual(env['LARP_DEFER'], '1')
-        self.assertEqual(env['HOME'], '/home/rt')
+        self.assertEqual(env['HOME'], '/home/user')
 
     def test_nvidia_profile(self):
         env = launch.build_env({}, self.s, self.opt, release=REL, base=BASE, nvidia=True)
@@ -98,8 +108,7 @@ class Env(unittest.TestCase):
         env = launch.build_env({}, self.s, self.opt, release=REL, base=BASE, nvidia=False,
                                have_streamline=True, have_dlss=True)
         self.assertEqual(env['LARP_NVPROFILE'], '0')
-        for var in ('LARP_RT_WHOLE', 'PROTON_ENABLE_NVAPI', 'DXVK_ENABLE_NVAPI', 'LARP_FRAME_GENERATION',
-                    'LARP_DLSS_PATH'):
+        for var in ('LARP_RT_WHOLE', 'PROTON_ENABLE_NVAPI', 'DXVK_ENABLE_NVAPI', 'LARP_FRAME_GENERATION'):
             self.assertNotIn(var, env)
 
     def test_frame_generation_only_on_nvidia(self):
@@ -147,8 +156,8 @@ class Env(unittest.TestCase):
             self.assertEqual(env['LARP_DEFER'], '0')
 
     def test_windows_path_conversion(self):
-        self.assertEqual(launch.bandaid_path('/home/rt/x/y.exe'), 'Z:\\home\\rt\\x\\y.exe')
-        self.assertEqual(launch.bandaid_path('libs/cache', Path('/home/rt/src')), 'Z:\\home\\rt\\src\\libs\\cache')
+        self.assertEqual(launch.bandaid_path('/home/user/x/y.exe'), 'Z:\\home\\user\\x\\y.exe')
+        self.assertEqual(launch.bandaid_path('libs/cache', Path('/home/user/src')), 'Z:\\home\\user\\src\\libs\\cache')
         self.assertEqual(launch.bandaid_path('D:\\larp\\cache'), 'D:\\larp\\cache')
 
     def test_diff_lines(self):
@@ -164,12 +173,12 @@ class Argv(unittest.TestCase):
     def setUp(self):
         self.s = _settings()
         self.opt = dict(self.s.opt_defaults)
-        self.game = '/home/rt/x/y.exe'
+        self.game = '/home/user/x/y.exe'
         self.exe = REL / 'bandaid.exe'
 
     def test_default_skips_intro(self):
         argv = launch.build_argv(self.game, self.opt, exe=self.exe)
-        self.assertEqual(argv[:5], ['umu-run', str(self.exe), 'run', 'Z:\\home\\rt\\x\\y.exe', '--execute'])
+        self.assertEqual(argv[:5], ['umu-run', str(self.exe), 'run', 'Z:\\home\\user\\x\\y.exe', '--execute'])
         self.assertEqual(argv[-2:], ['--', '-skipToIIS'])
 
     def test_intro_drops_skip(self):
@@ -278,10 +287,10 @@ class ExtraEnv(unittest.TestCase):
     def test_extra_env_paths_converted(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / 'extra.env'
-            f.write_text('# repair loop\nLARP_SHADER_REPLACE=/home/rt/repair/replace\n'
+            f.write_text('# extra settings\nLARP_SHADER_REPLACE=/home/user/fixes/replace\n'
                          'LARP_D3D12_DRED=1\nLARP_SHADER_SAVE=0\n')
             env = launch.read_extra_env(f, BASE)
-            self.assertEqual(env['LARP_SHADER_REPLACE'], 'Z:\\home\\rt\\repair\\replace')
+            self.assertEqual(env['LARP_SHADER_REPLACE'], 'Z:\\home\\user\\fixes\\replace')
             self.assertEqual(env['LARP_D3D12_DRED'], '1')
             self.assertEqual(env['LARP_SHADER_SAVE'], '0')
             f.write_text('not a pair\n')

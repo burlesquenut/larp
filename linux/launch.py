@@ -32,7 +32,8 @@ STEAM_PROTON = Path.home() / '.local/share/Steam/steamapps/common/Proton - Exper
 PRINT_PREFIXES = ('LARP_', 'PROTON', 'DXVK', 'WINE')
 PRINT_NAMES = ('GAMEID', 'PROTONPATH', 'STORE')
 BASIC_KEYS = {'frame_rate', 'stream_budget', 'warm_up', 'mfg_unlocker', 'resolution', 'display_mode',
-              'monitor', 'priority', 'ds_triggers', 'ds_lightbar', 'cache_dir', 'data_dir', 'dlss_dir', 'fsr_dir'}
+              'monitor', 'priority', 'ds_triggers', 'ds_lightbar', 'cache_dir', 'data_dir', 'dlss_dir', 'fsr_dir',
+              'shared_gpu_memory'}
 
 
 class LaunchError(Exception):
@@ -43,7 +44,7 @@ class LaunchError(Exception):
 class Extra:
     default: str
     values: list[str]
-    sets: dict[str, tuple[str, str]]      # value -> (VAR, val)
+    sets: dict[str, list[tuple[str, str]]]  # value -> [(VAR, val), ...]
 
 
 @dataclass
@@ -83,7 +84,7 @@ def _parse_switches(lines: list[str]) -> dict[str, str]:
 
 _EXTRA_ROW = re.compile(
     r"^\s*([a-z_][a-z0-9_]*)\s*=\s*@\{\s*default = '([^']*)'; values = @\(([^)]*)\); sets = @\{(.*)\}\s*\}\s*$")
-_SET = re.compile(r"'([^']*)'\s*=\s*@\(\s*'([^']*)'\s*,\s*'([^']*)'\s*\)")
+_SET = re.compile(r"'([^']*)'\s*=\s*@\(([^)]*)\)")  # 'value' = @('VAR', 'val' [, 'VAR2', 'val2'])
 
 
 def _parse_extra(lines: list[str]) -> dict[str, Extra]:
@@ -95,9 +96,12 @@ def _parse_extra(lines: list[str]) -> dict[str, Extra]:
         if not m:
             raise LaunchError(f"{LAUNCH_PS1}: cannot parse extra row: {line.strip()}")
         name, default, values_s, sets_s = m.groups()
-        sets: dict[str, tuple[str, str]] = {}
+        sets: dict[str, list[tuple[str, str]]] = {}
         for sm in _SET.finditer(sets_s):
-            sets[sm.group(1)] = (sm.group(2), sm.group(3))
+            pairs = re.findall(r"'([^']*)'", sm.group(2))
+            if not pairs or len(pairs) % 2:
+                raise LaunchError(f"{LAUNCH_PS1}: sets of {name} need VAR/value pairs: {sm.group(0)}")
+            sets[sm.group(1)] = list(zip(pairs[::2], pairs[1::2]))
         if _SET.sub('', sets_s).strip(' ;\t'):
             raise LaunchError(f"{LAUNCH_PS1}: cannot parse sets of {name}")
         rows[name] = Extra(default, re.findall(r"'([^']*)'", values_s), sets)
@@ -110,11 +114,7 @@ def parse_launch_ps1(text: str) -> Settings:
     lines = text.splitlines()
     switches = _parse_switches(_block(lines, r'^\s*\$switches = \[ordered\]@\{\s*$', 'switches'))
     extra = _parse_extra(_block(lines, r'^\s*\$extra = \[ordered\]@\{\s*$', 'extra'))
-    opt_line = [ln for ln in lines if re.match(r'^\s*\$opt = @\{.*\}\s*$', ln)]
-    if len(opt_line) != 1:
-        raise LaunchError(f"{LAUNCH_PS1}: expected one '$opt = @{{ ... }}' line, found {len(opt_line)}")
-    body = re.search(r'@\{(.*)\}', opt_line[0]).group(1)
-    opt = dict(re.findall(r"(\w+) = '([^']*)'", body))
+    opt = dict(re.findall(r"(\w+) = '([^']*)'", "\n".join(_block(lines, r'^\s*\$opt = @\{\s*$', 'opt'))))
     if set(opt) != BASIC_KEYS:
         raise LaunchError(f"{LAUNCH_PS1}: $opt keys changed: {sorted(set(opt) ^ BASIC_KEYS)}")
     for k, ex in extra.items():
@@ -157,8 +157,8 @@ def parse_options_ini(text: str, settings: Settings, name: str = 'options.ini') 
         raise LaunchError(f"{name}: ds_triggers is auto, on or off, not {opt['ds_triggers']}")
     if not _in(opt['ds_lightbar'], ['default', 'red', 'amber', 'white', 'magenta', 'off']):
         raise LaunchError(f"{name}: ds_lightbar is default, red, amber, white, magenta or off, not {opt['ds_lightbar']}")
-    if not _in(opt['display_mode'], ['window', 'borderless']):
-        raise LaunchError(f"{name}: display_mode is window or borderless, not {opt['display_mode']}")
+    if not _in(opt['display_mode'], ['default', 'window', 'borderless']):
+        raise LaunchError(f"{name}: display_mode is default, window or borderless, not {opt['display_mode']}")
     if not _in(opt['mfg_unlocker'], ['off', 'on']):
         raise LaunchError(f"{name}: mfg_unlocker is off or on, not {opt['mfg_unlocker']}")
     if not _in(opt['warm_up'], ['used', 'all']):
@@ -207,17 +207,25 @@ def build_env(outer: dict[str, str], s: Settings, opt: dict[str, str], *, releas
     if opt['ds_lightbar'].lower() != 'default':
         env['LARP_DS_LIGHTBAR'] = opt['ds_lightbar']
     for k, ex in s.extra.items():
-        for val, (var, setval) in ex.sets.items():
+        for val, pairs in ex.sets.items():
             if val.lower() == opt[k].lower():
-                env[var] = setval
+                for var, setval in pairs:
+                    env[var] = setval
     if opt['resolution'].lower() != 'default':
         env['LARP_RESOLUTION'] = opt['resolution']
     for key, var in (('cache_dir', 'LARP_CACHE_DIR'), ('data_dir', 'LARP_DATA_DIR')):
         if opt[key].lower() != 'default':
             env[var] = bandaid_path(opt[key], base)
-    if opt['dlss_dir'].lower() != 'none':
+    # As scripts/launch.ps1: none is off; default is the folder beside bandaid.exe, set only if it is there.
+    if opt['dlss_dir'].lower() == 'default':
+        if have_dlss:
+            env['LARP_DLSS_PATH'] = bandaid_path(str(release / 'dlss'), base)
+    elif opt['dlss_dir'].lower() != 'none':
         env['LARP_DLSS_PATH'] = bandaid_path(opt['dlss_dir'], base)
-    if opt['fsr_dir'].lower() != 'none':
+    if opt['fsr_dir'].lower() == 'default':
+        if (release / 'fsr').is_dir():
+            env['LARP_FSR_PATH'] = bandaid_path(str(release / 'fsr'), base)
+    elif opt['fsr_dir'].lower() != 'none':
         env['LARP_FSR_PATH'] = bandaid_path(opt['fsr_dir'], base)
 
     # Each only if not already set (by options.ini or the shell).
@@ -244,7 +252,7 @@ _PATH_VARS = {'LARP_SHADER_REPLACE', 'LARP_SHADER_SAVE', 'LARP_CACHE_DIR', 'LARP
 
 
 def read_extra_env(path: Path | None, base: Path = ROOT) -> dict[str, str]:
-    """Optional KEY=VALUE lines applied last (for the repair loop: LARP_SHADER_REPLACE,
+    """Optional KEY=VALUE lines applied last (e.g. LARP_SHADER_REPLACE,
     LARP_SHADER_SAVE, LARP_D3D12_DRED ...). `#` starts a comment. Linux paths in the path
     variables are converted to the Windows form bandaid needs."""
     if path is None or not path.is_file():
