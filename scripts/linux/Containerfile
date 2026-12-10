@@ -1,0 +1,17 @@
+FROM fedora:45
+
+# Cross-compile toolchain for x86_64-pc-windows-msvc: clang-cl and lld-link (LLVM), llvm-lib,
+# plus the Rust MSVC target. xwin (installed below) fetches the Windows SDK and CRT headers and libs.
+RUN dnf install -y clang lld llvm gcc git python3 tar xz \
+    && dnf clean all
+
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/cargo/bin:$PATH
+
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none \
+    && rustup toolchain install 1.98.1 --profile minimal -c rustfmt,clippy -t x86_64-pc-windows-msvc \
+    && rustup default 1.98.1 \
+    && cargo install xwin --locked --root /opt/cargo
+
+WORKDIR /src

@@ -416,6 +416,16 @@ The build also compiles the replacement shaders in `shaders\replace\` into
 `target\shader-replace\`, where bandaid finds them. `LARP_SHADERS_DIR` names
 another folder holding `replace\` to build from.
 
+### On Linux
+
+`scripts/linux/build.sh --accept-ms-license` cross-compiles the same Windows
+build in a podman or docker container (`scripts/linux/Containerfile`). The
+first run downloads Microsoft's Windows SDK and CRT with xwin, which needs
+your acceptance of Microsoft's license. It also downloads Microsoft's Linux
+`dxc` release unless `DXC` names one. Output: `target/x86_64-pc-windows-msvc/release/bandaid.exe`
+and `target/shader-replace/`. Work files go to `.linux-build/` (git-ignored).
+`--rebuild` rebuilds the image; `BANDAID_BUILD_MEM` caps the container's memory.
+
 The sources of libopus 1.5.2, libdeflate 1.27 and Dear ImGui 1.93.1, and the
 Inter 4.1 font, are included, unmodified, under `third-party/`, and built by
 `crates/larp-opus`, `crates/larp-deflate` and `crates/larp-imgui`. To build
