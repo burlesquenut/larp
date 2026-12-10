@@ -3777,8 +3777,8 @@ const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
-/// One of our passes, `source` compiled for a root signature of `shape`.
-fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+/// Compile an internal compute pass through the host D3D compiler.
+fn compile_pass(source: &str) -> Result<ID3DBlob, String> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -3797,16 +3797,28 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             Some(&mut errors),
         )
     };
-    if compiled.is_err() {
+    if let Err(error) = compiled {
         let text = errors.map(|e| {
             // SAFETY: the blob's own bytes.
-            let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+            let b = unsafe {
+                std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize())
+            };
             String::from_utf8_lossy(b).into_owned()
         });
-        tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");
-        return None;
+        return Err(text.unwrap_or_else(|| error.to_string()));
     }
-    let code = code?;
+    code.ok_or_else(|| "the compiler returned no shader bytecode".into())
+}
+
+/// One of our passes, `source` compiled for a root signature of `shape`.
+fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+    let code = match compile_pass(source) {
+        Ok(code) => code,
+        Err(errors) => {
+            tracing::warn!(what, errors, "host ray tracing: a pass of ours does not compile");
+            return None;
+        }
+    };
     let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
     params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
     params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
@@ -4065,17 +4077,48 @@ void main(uint3 id : SV_DispatchThreadID) {
 ";
 
 /// A range of the pool copied to another: `quads` 16-byte units from byte `source` to byte
-/// `dest` of u0, the threads stepping by `threads`.
+/// `dest` of u0, the threads stepping by `threads`. Structured UAV indexing keeps both
+/// reads and writes in the same UAV state, including with Wine's D3DCompile, whose
+/// RWByteAddressBuffer load methods are not implemented. The root UAV is unchanged;
+/// its GPU address names this pool and the shader supplies the four-byte stride.
 const COPY: &str = r"
 cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
-RWByteAddressBuffer pool : register(u0);
+RWStructuredBuffer<uint> pool : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     for (uint q = id.x; q < quads; q += threads) {
-        pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
+        uint from = (source >> 2u) + 4u * q;
+        uint to = (dest >> 2u) + 4u * q;
+        uint4 value = uint4(pool[from], pool[from + 1u], pool[from + 2u], pool[from + 3u]);
+        pool[to] = value.x;
+        pool[to + 1u] = value.y;
+        pool[to + 2u] = value.z;
+        pool[to + 3u] = value.w;
     }
 }
 ";
+
+#[cfg(test)]
+mod pass_compile_tests {
+    use super::{COPY, DECODE, INSTANCES, POSITIONS, TRIANGLES, compile_pass};
+
+    /// Run under the same Wine/Proton compiler as the game: a shader accepted by
+    /// Microsoft's compiler may still use an operation Wine has not implemented.
+    #[test]
+    fn ray_tracing_passes_compile() {
+        for (name, source) in [
+            ("packed indices", DECODE),
+            ("quantised positions", POSITIONS),
+            ("triangle positions", TRIANGLES),
+            ("copies of positions", COPY),
+            ("instances with their copies", INSTANCES),
+        ] {
+            let code = compile_pass(source).unwrap_or_else(|error| panic!("{name}: {error}"));
+            // SAFETY: the successful compilation owns this blob.
+            assert!(unsafe { code.GetBufferSize() } > 0, "{name}: empty shader");
+        }
+    }
+}
 
 // ---- what the report says of the structures the committed hits' samples name ----
 
